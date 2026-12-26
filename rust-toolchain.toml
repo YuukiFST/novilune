@@ -1,0 +1,5 @@
+# gpui-fast uses standard library APIs stabilized in this release.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

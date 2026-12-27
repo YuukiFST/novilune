@@ -1,7 +1,6 @@
 //! Runs one sweep, to measure it or to remove it.
 
 use std::io::ErrorKind;
-use std::time::SystemTime;
 
 use anyhow::Context;
 
@@ -22,24 +21,22 @@ pub(crate) fn run(
     walker.keep = planned.keep.clone();
     let path = planned.sweep.path();
     let long_path = verbatim(path);
-    let entry = match Entry::read(long_path.clone()) {
+    match Entry::read(long_path.clone()) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Tally::default()),
         read => read.with_context(|| format!("\"{}\" could not be read", path.display()))?,
     };
     match &planned.sweep {
         Sweep::Tree { .. } => {
             walker.boundary = guard.check_removal(path)?;
-            Ok(walker.tree(&entry))
+            Ok(walker.tree(&long_path))
         }
         Sweep::Contents { min_age, .. } => {
             walker.boundary = guard.check_emptying(path)?;
             walker.keep.extend(guard.own_below(path, &walker.boundary));
-            if let Some(age) = min_age {
-                let Some(limit) = SystemTime::now().checked_sub(*age) else {
-                    // Nothing is older than the calendar.
-                    return Ok(Tally::default());
-                };
-                walker.untouched_since = Some(limit);
+            if let Some(age) = min_age
+                && !walker.spare_newer_than(*age)
+            {
+                return Ok(Tally::default());
             }
             Ok(walker.contents(&long_path))
         }
@@ -52,7 +49,7 @@ pub(crate) fn run(
                     continue;
                 }
                 walker.boundary = guard.check_removal(&path.join(name))?;
-                tally += walker.tree(&file);
+                tally += walker.tree(&file.path);
             }
             Ok(tally)
         }

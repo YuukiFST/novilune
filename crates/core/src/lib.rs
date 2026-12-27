@@ -10,6 +10,7 @@ pub mod clean;
 pub mod disk;
 mod drivers;
 pub mod elevation;
+mod folder;
 pub mod format;
 pub mod guard;
 mod handle;

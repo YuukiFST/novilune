@@ -1,5 +1,4 @@
-use std::ffi::OsString;
-use std::fs;
+use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -10,6 +9,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use rayon::prelude::*;
 
+use crate::folder;
+use crate::handle::{Opened, Purpose};
 use crate::model::{Cancel, Text};
 use crate::paths::{SystemPaths, verbatim};
 use crate::{pool, walk, win};
@@ -56,7 +57,8 @@ pub fn map(root: &Path, cancel: &Cancel, on_progress: &(dyn Fn(u64) + Sync)) -> 
         total: AtomicU64::new(0),
         last_event: Mutex::new(Instant::now()),
     };
-    let node = pool::run(|| mapper.folder(&verbatim(root), root.display().to_string(), 0));
+    let open = Opened::open(&verbatim(root), Purpose::ListFolder);
+    let node = pool::run(|| mapper.folder(open, root.display().to_string(), 0));
     (!cancel.is_cancelled()).then_some(node)
 }
 
@@ -68,26 +70,32 @@ struct Mapper<'a> {
 }
 
 struct Listing {
-    folders: Vec<OsString>,
+    folders: Vec<Box<[u16]>>,
     large_files: Vec<Node>,
     file_bytes: u64,
 }
 
 impl Mapper<'_> {
-    fn folder(&self, path: &Path, name: String, depth: u32) -> Node {
+    fn folder(&self, open: io::Result<Opened>, name: String, depth: u32) -> Node {
         let mut node = Node { name, bytes: 0, is_dir: true, children: Vec::new(), other_bytes: 0 };
+        let Ok(folder) = open else {
+            return node;
+        };
         if depth == MAP_DEPTH {
-            node.bytes = self.bytes_below(path);
+            node.bytes = self.bytes_below(&folder);
             node.other_bytes = node.bytes;
             return node;
         }
-        let listing = self.list(path, true);
+        let listing = self.list(&folder, true);
         let mut children: Vec<Node> = listing
             .folders
             .into_par_iter()
             .map(|name| {
-                let shown = name.to_string_lossy().into_owned();
-                self.folder(&path.join(name), shown, depth + 1)
+                self.folder(
+                    folder.entry(&name, Purpose::ListFolder),
+                    folder::text(&name),
+                    depth + 1,
+                )
             })
             .collect();
         node.bytes = listing.file_bytes + children.iter().map(|child| child.bytes).sum::<u64>();
@@ -101,44 +109,42 @@ impl Mapper<'_> {
         node
     }
 
-    fn bytes_below(&self, path: &Path) -> u64 {
-        let listing = self.list(path, false);
-        let below: u64 =
-            listing.folders.into_par_iter().map(|name| self.bytes_below(&path.join(name))).sum();
-        listing.file_bytes + below
+    fn bytes_below(&self, folder: &Opened) -> u64 {
+        let listing = self.list(folder, false);
+        let below = |name: Box<[u16]>| {
+            folder
+                .entry(&name, Purpose::ListFolder)
+                .map_or(0, |subfolder| self.bytes_below(&subfolder))
+        };
+        listing.file_bytes + listing.folders.into_par_iter().map(below).sum::<u64>()
     }
 
-    fn list(&self, path: &Path, keep_large_files: bool) -> Listing {
+    fn list(&self, folder: &Opened, keep_large_files: bool) -> Listing {
         let mut listing = Listing { folders: Vec::new(), large_files: Vec::new(), file_bytes: 0 };
         if self.cancel.is_cancelled() {
             return listing;
         }
-        let Ok(entries) = fs::read_dir(path) else {
-            return listing;
-        };
-        for entry in entries.flatten() {
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if metadata.is_dir() {
-                listing.folders.push(entry.file_name());
-                continue;
+        // What was listed before an error still counts.
+        let _ = folder.visit(|name, facts| {
+            if facts.leads_elsewhere() {
+                return;
             }
-            if metadata.is_symlink() {
-                continue;
+            if facts.is_dir() {
+                listing.folders.push(name.into());
+                return;
             }
-            let bytes = walk::local_bytes(&metadata);
+            let bytes = walk::local_bytes(facts);
             listing.file_bytes += bytes;
             if keep_large_files && bytes >= SMALLEST_NODE {
                 listing.large_files.push(Node {
-                    name: entry.file_name().to_string_lossy().into_owned(),
+                    name: folder::text(name),
                     bytes,
                     is_dir: false,
                     children: Vec::new(),
                     other_bytes: 0,
                 });
             }
-        }
+        });
         self.advance(listing.file_bytes);
         listing
     }

@@ -5,17 +5,21 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use rayon::prelude::*;
 
-use crate::handle::{self, Held, Purpose};
+use crate::folder::{self, Facts};
+use crate::handle::{Held, Identity, Opened, Purpose};
 use crate::model::{Cancel, Tally};
-use crate::paths::{fold, is_below};
+use crate::paths::{SANDBOX_VARIABLE, fold, is_below};
 
-const ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+pub(crate) const ATTRIBUTE_DIRECTORY: u32 = 0x10;
+pub(crate) const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+/// These may take less space than their size.
+const ATTRIBUTE_SPARSE: u32 = 0x200;
+const ATTRIBUTE_COMPRESSED: u32 = 0x800;
 /// Cloud files that are not on this disk.
 const ATTRIBUTE_OFFLINE: u32 = 0x1000;
 const ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
@@ -26,11 +30,17 @@ pub(crate) fn is_link(metadata: &Metadata) -> bool {
 }
 
 /// Bytes the file takes from this disk, as far as a directory listing tells.
-pub(crate) fn local_bytes(metadata: &Metadata) -> u64 {
-    if metadata.file_attributes() & (ATTRIBUTE_OFFLINE | ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
+pub(crate) fn local_bytes(facts: Facts) -> u64 {
+    // The files of a sandbox are holes that stand for real ones.
+    static IS_SANDBOX: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os(SANDBOX_VARIABLE).is_some());
+    if facts.attributes & (ATTRIBUTE_OFFLINE | ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 {
         return 0;
     }
-    metadata.len()
+    if facts.attributes & (ATTRIBUTE_SPARSE | ATTRIBUTE_COMPRESSED) != 0 && !*IS_SANDBOX {
+        return facts.allocated;
+    }
+    facts.size
 }
 
 /// Real folders directly inside `dir`, links left out.
@@ -65,14 +75,6 @@ impl Entry {
     }
 }
 
-/// Extracting or copying keeps an old modification time but sets a new
-/// creation time, so both count.
-fn is_newer_than(metadata: &Metadata, limit: SystemTime) -> bool {
-    [metadata.modified(), metadata.created()]
-        .into_iter()
-        .any(|time| time.is_ok_and(|time| time > limit))
-}
-
 /// Folder listing with the metadata Windows returns along with the names.
 pub(crate) fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     let entries = fs::read_dir(dir)?;
@@ -94,22 +96,39 @@ pub(crate) enum Mode<'a> {
 pub(crate) struct Walker<'a> {
     pub cancel: &'a Cancel,
     pub mode: Mode<'a>,
-    /// Entries touched after this moment stay.
-    pub untouched_since: Option<SystemTime>,
+    /// Entries touched after this moment stay. In the units of [`Facts`].
+    untouched_since: Option<u64>,
     /// Folded paths that stay, with everything in them.
     pub keep: Vec<String>,
     /// Folded real path the guard approved. Nothing outside it is removed.
     pub boundary: String,
     /// Names met so far of each file that has several.
-    names_met: Mutex<HashMap<(u32, u64), u32>>,
+    names_met: Mutex<HashMap<u64, u32>>,
 }
 
+struct Found {
+    name: Box<[u16]>,
+    facts: Facts,
+}
+
+/// A folder on the way down, with its folded path when something must stay.
+struct Place {
+    folder: Opened,
+    path: Option<String>,
+}
+
+/// Enough that handing them to another thread costs nothing beside the work.
+const FILES_PER_TASK: usize = 256;
 const LARGE_FILE: u64 = 1024 * 1024;
 const SKIPPED: Tally = Tally { bytes: 0, files: 0, skipped: 1 };
 
 fn sum(mut left: Tally, right: Tally) -> Tally {
     left += right;
     left
+}
+
+fn is_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
 }
 
 impl<'a> Walker<'a> {
@@ -124,151 +143,241 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Only what was not touched in the last `age` goes. `false` when nothing
+    /// can be that old.
+    pub(crate) fn spare_newer_than(&mut self, age: Duration) -> bool {
+        self.untouched_since = SystemTime::now().checked_sub(age).and_then(file_time);
+        self.untouched_since.is_some()
+    }
+
     /// Everything inside `dir`, which itself stays. `dir` is verbatim.
     pub(crate) fn contents(&self, dir: &Path) -> Tally {
-        if matches!(self.mode, Mode::Measure) {
-            return self.children(dir);
-        }
-        let Ok(_held) = self.hold_folder(dir, Purpose::EmptyFolder) else {
-            return SKIPPED;
-        };
-        self.children(dir)
+        self.open_root(dir, Purpose::EmptyFolder).map_or(SKIPPED, |place| self.children(&place))
     }
 
-    /// `entry` and everything inside it.
-    pub(crate) fn tree(&self, entry: &Entry) -> Tally {
-        if !entry.is_dir() || entry.is_link() {
-            return self.leaf(entry, &mut None);
+    /// The entry at `path`, which is verbatim, and everything inside it.
+    pub(crate) fn tree(&self, path: &Path) -> Tally {
+        match self.whole(path) {
+            Ok(tally) => tally,
+            Err(error) if is_gone(&error) => Tally::default(),
+            Err(_) => SKIPPED,
         }
-        self.folder(entry)
     }
 
-    fn folder(&self, entry: &Entry) -> Tally {
-        if self.cancel.is_cancelled() {
-            return Tally::default();
+    fn whole(&self, path: &Path) -> io::Result<Tally> {
+        let facts = Opened::open(path, Purpose::Look)?.identity()?.facts;
+        if facts.is_dir() && !facts.is_link() {
+            let place = self
+                .open_root(path, Purpose::RemoveFolder)
+                .or_else(|_| self.open_root(path, Purpose::EmptyFolder))?;
+            return Ok(self.folder(&place, facts));
         }
-        if matches!(self.mode, Mode::Measure) {
-            return self.children(&entry.path);
+        if self.is_recent(facts) {
+            return Ok(Tally::default());
         }
-        // A program that works in the folder may allow emptying it but not
-        // removing it.
-        let held = self
-            .hold_folder(&entry.path, Purpose::RemoveFolder)
-            .or_else(|_| self.hold_folder(&entry.path, Purpose::EmptyFolder));
-        let held = match held {
-            Ok(held) => held,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Tally::default(),
-            Err(_) => return SKIPPED,
+        let Mode::Remove(on_removed) = self.mode else {
+            let file = Opened::open(path, Purpose::Look)?;
+            let bytes = self.bytes_once(&file.identity()?);
+            return Ok(Tally { bytes, files: 1, skipped: 0 });
         };
-        let mut tally = self.children(&entry.path);
-        if self.cancel.is_cancelled() || self.is_recent(&entry.metadata) {
+        let held = Held::open_within(path, Purpose::RemoveLeaf, &self.boundary)?;
+        self.remove_leaf(&held.opened, on_removed)
+    }
+
+    /// Where the walk starts is the one place checked against the boundary:
+    /// everything else is opened from a folder already held.
+    fn open_root(&self, dir: &Path, purpose: Purpose) -> io::Result<Place> {
+        let folder = match self.mode {
+            Mode::Measure => Opened::open(dir, Purpose::ListFolder)?,
+            Mode::Remove(_) => {
+                let folder = Held::open_within(dir, purpose, &self.boundary)?.opened;
+                ensure_real_folder(&folder)?;
+                folder
+            }
+        };
+        Ok(Place { folder, path: (!self.keep.is_empty()).then(|| fold(dir)) })
+    }
+
+    /// The subfolder `found` of `place`. While it is held to be removed, no
+    /// program can rename it or any folder above it.
+    fn enter(&self, place: &Place, found: &Found) -> io::Result<Place> {
+        let open = |purpose| place.folder.entry(&found.name, purpose);
+        let folder = match self.mode {
+            Mode::Measure => open(Purpose::ListFolder)?,
+            // A program that works in the folder may allow emptying it but not
+            // removing it.
+            Mode::Remove(_) => {
+                let folder = open(Purpose::RemoveFolder).or_else(|_| open(Purpose::EmptyFolder))?;
+                ensure_real_folder(&folder)?;
+                folder
+            }
+        };
+        Ok(Place { folder, path: place.path_of(&found.name) })
+    }
+
+    fn folder(&self, place: &Place, facts: Facts) -> Tally {
+        let mut tally = self.children(place);
+        let is_measuring = matches!(self.mode, Mode::Measure);
+        if is_measuring || self.cancel.is_cancelled() || self.is_recent(facts) {
             return tally;
         }
         // Fails, as it should, when something inside had to stay.
-        if held.remove().is_err() && list(&entry.path).is_ok_and(|rest| rest.is_empty()) {
+        if place.folder.remove().is_err() && is_empty(&place.folder) {
             tally += SKIPPED;
         }
         tally
     }
 
-    /// Keeps other programs from swapping `dir` for a link meanwhile.
-    fn hold_folder(&self, dir: &Path, purpose: Purpose) -> io::Result<Held> {
-        let held = Held::open_within(dir, purpose, &self.boundary)?;
-        if handle::leads_elsewhere(&held)? {
-            return Err(io::ErrorKind::PermissionDenied.into());
+    fn children(&self, place: &Place) -> Tally {
+        if self.cancel.is_cancelled() {
+            return Tally::default();
         }
-        Ok(held)
-    }
-
-    fn children(&self, dir: &Path) -> Tally {
-        let Ok(entries) = list(dir) else {
+        let (mut files, mut folders) = (Vec::new(), Vec::new());
+        let listed = place.folder.visit(|name, facts| {
+            if place.path_of(name).is_some_and(|path| self.is_kept(&path)) {
+                return;
+            }
+            let is_folder = facts.is_dir() && !facts.is_link();
+            let group = if is_folder { &mut folders } else { &mut files };
+            group.push(Found { name: name.into(), facts });
+        });
+        if listed.is_err() {
             return SKIPPED;
-        };
-        let mut tally = Tally::default();
-        let mut folders = Vec::new();
-        let mut has_linked_files = None;
-        for entry in entries {
-            if self.cancel.is_cancelled() {
-                return tally;
-            }
-            if self.is_kept(&entry.path) {
-                continue;
-            }
-            if entry.is_dir() && !entry.is_link() {
-                folders.push(entry);
-            } else {
-                tally += self.leaf(&entry, &mut has_linked_files);
-            }
         }
-        let below =
-            folders.par_iter().map(|folder| self.folder(folder)).reduce(Tally::default, sum);
+        let tally = files
+            .par_chunks(FILES_PER_TASK)
+            .map(|files| self.leaves(place, files))
+            .reduce(Tally::default, sum);
+        let below = folders
+            .par_iter()
+            .map(|found| match self.enter(place, found) {
+                Ok(subfolder) => self.folder(&subfolder, found.facts),
+                Err(error) if is_gone(&error) => Tally::default(),
+                Err(_) => SKIPPED,
+            })
+            .reduce(Tally::default, sum);
         sum(tally, below)
     }
 
+    fn leaves(&self, place: &Place, files: &[Found]) -> Tally {
+        let mut tally = Tally::default();
+        let mut has_linked_files = None;
+        for file in files {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            tally += self.leaf(place, file, &mut has_linked_files);
+        }
+        tally
+    }
+
     /// A file, or a link that is removed without being followed.
-    fn leaf(&self, entry: &Entry, has_linked_files: &mut Option<bool>) -> Tally {
-        if self.is_recent(&entry.metadata) {
+    fn leaf(&self, place: &Place, found: &Found, has_linked_files: &mut Option<bool>) -> Tally {
+        if self.is_recent(found.facts) {
             return Tally::default();
         }
         let Mode::Remove(on_removed) = self.mode else {
-            let bytes = self.bytes_to_free(entry, has_linked_files);
+            let bytes = self.bytes_to_free(place, found, has_linked_files);
             return Tally { bytes, files: 1, skipped: 0 };
         };
-        match self.remove_leaf(&entry.path) {
-            Ok(Some(bytes)) => {
-                on_removed(bytes);
-                Tally { bytes, files: 1, skipped: 0 }
-            }
-            Ok(None) => Tally::default(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Tally::default(),
+        let removed = place
+            .folder
+            .entry(&found.name, Purpose::RemoveLeaf)
+            .and_then(|file| self.remove_leaf(&file, on_removed));
+        match removed {
+            Ok(tally) => tally,
+            Err(error) if is_gone(&error) => Tally::default(),
             Err(_) => SKIPPED,
         }
     }
 
-    /// Bytes freed, or `None` when the file was touched since it was listed.
-    fn remove_leaf(&self, path: &Path) -> io::Result<Option<u64>> {
-        let held = Held::open_within(path, Purpose::RemoveLeaf, &self.boundary)?;
-        let metadata = held.metadata()?;
-        if self.is_recent(&metadata) {
-            return Ok(None);
+    /// Nothing when the file was touched since it was listed.
+    fn remove_leaf(&self, file: &Opened, on_removed: &(dyn Fn(u64) + Sync)) -> io::Result<Tally> {
+        let Identity { facts, links, .. } = file.identity()?;
+        if self.is_recent(facts) {
+            return Ok(Tally::default());
         }
+        file.remove()?;
         // The last name to go is the one that frees the space.
-        let frees_nothing = is_link(&metadata) || held.has_other_names();
-        held.remove()?;
-        Ok(Some(if frees_nothing { 0 } else { local_bytes(&metadata) }))
+        let frees_nothing = facts.is_link() || links > 1;
+        let bytes = if frees_nothing { 0 } else { local_bytes(facts) };
+        on_removed(bytes);
+        Ok(Tally { bytes, files: 1, skipped: 0 })
     }
 
-    /// A file with several names counts once, when all of them are in here.
-    /// Opening every file to ask makes a scan several times slower. Package
-    /// managers link whole folders, so the first file answers for the small
-    /// ones beside it; removing asks each file.
-    fn bytes_to_free(&self, entry: &Entry, has_linked_files: &mut Option<bool>) -> u64 {
-        let bytes = if entry.is_link() { 0 } else { local_bytes(&entry.metadata) };
+    /// Opening every file to ask for its names makes a scan several times
+    /// slower. Package managers link whole folders, so the first file answers
+    /// for the small ones beside it; removing asks each file.
+    fn bytes_to_free(
+        &self,
+        place: &Place,
+        found: &Found,
+        has_linked_files: &mut Option<bool>,
+    ) -> u64 {
+        let facts = found.facts;
+        let bytes = if facts.is_link() { 0 } else { local_bytes(facts) };
         if bytes == 0 || (bytes < LARGE_FILE && *has_linked_files == Some(false)) {
             return bytes;
         }
-        let Ok(links) = handle::links_of(&entry.path) else {
+        let asked = place.folder.entry(&found.name, Purpose::Look).and_then(|file| file.identity());
+        let Ok(identity) = asked else {
             return bytes;
         };
-        has_linked_files.get_or_insert(links.count > 1);
-        if links.count <= 1 {
+        has_linked_files.get_or_insert(identity.links > 1);
+        self.bytes_once(&Identity { facts, ..identity })
+    }
+
+    /// A file with several names counts once, when all of them are in here.
+    fn bytes_once(&self, file: &Identity) -> u64 {
+        if file.facts.is_link() {
+            return 0;
+        }
+        let bytes = local_bytes(file.facts);
+        if file.links <= 1 {
             return bytes;
         }
         let mut names_met = self.names_met.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let met = names_met.entry(links.file_id).or_default();
+        let met = names_met.entry(file.file_id).or_default();
         *met += 1;
-        if *met == links.count { bytes } else { 0 }
+        if *met == file.links { bytes } else { 0 }
     }
 
-    fn is_recent(&self, metadata: &Metadata) -> bool {
-        self.untouched_since.is_some_and(|limit| is_newer_than(metadata, limit))
+    /// Extracting or copying keeps an old modification time but sets a new
+    /// creation time, so both count.
+    fn is_recent(&self, facts: Facts) -> bool {
+        self.untouched_since.is_some_and(|limit| facts.modified.max(facts.created) > limit)
     }
 
-    fn is_kept(&self, path: &Path) -> bool {
-        if self.keep.is_empty() {
-            return false;
-        }
-        let path = fold(path);
-        self.keep.iter().any(|kept| *kept == path || is_below(&path, kept))
+    fn is_kept(&self, path: &str) -> bool {
+        self.keep.iter().any(|kept| kept == path || is_below(path, kept))
     }
+}
+
+impl Place {
+    fn path_of(&self, name: &[u16]) -> Option<String> {
+        let path = self.path.as_ref()?;
+        Some(format!("{path}\\{}", folder::text(name).to_lowercase()))
+    }
+}
+
+/// A folder that is, itself, not a link to another.
+fn ensure_real_folder(folder: &Opened) -> io::Result<()> {
+    let facts = folder.identity()?.facts;
+    if facts.is_dir() && !facts.is_link() {
+        return Ok(());
+    }
+    Err(io::ErrorKind::PermissionDenied.into())
+}
+
+fn is_empty(folder: &Opened) -> bool {
+    let mut is_empty = true;
+    folder.visit(|_, _| is_empty = false).is_ok() && is_empty
+}
+
+/// In the 100 ns units Windows counts since 1601.
+fn file_time(time: SystemTime) -> Option<u64> {
+    const UNIX_EPOCH_IN_WINDOWS: u64 = 116_444_736_000_000_000;
+    let since_epoch = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let ticks = u64::try_from(since_epoch.as_nanos() / 100).ok()?;
+    ticks.checked_add(UNIX_EPOCH_IN_WINDOWS)
 }

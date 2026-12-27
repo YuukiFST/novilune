@@ -3,36 +3,42 @@
 //! cleans folders any program can write to.
 
 use std::ffi::OsString;
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 
+use windows::Wdk::Storage::FileSystem::{
+    FILE_ALL_INFORMATION, FileAllInformation, NtQueryInformationFile,
+};
 use windows::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-    HANDLE, WIN32_ERROR,
+    HANDLE, STATUS_BUFFER_OVERFLOW, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo,
-    FileDispositionInfoEx, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+    FileDispositionInfo, FileDispositionInfoEx, GETFINALPATHNAMEBYHANDLE_FLAGS,
     GetFinalPathNameByHandleW, ReOpenFile, SetFileInformationByHandle,
 };
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
+use crate::folder::{self, Facts, status_error};
 use crate::paths::{fold, is_below};
-use crate::walk::is_link;
 
 const PATH_CAPACITY: usize = 32 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Purpose {
     Look,
+    /// Other programs may do anything with the folder meanwhile.
+    ListFolder,
     /// The folder stays, and no other program can rename or remove it meanwhile.
     EmptyFolder,
     /// Same, and the folder itself goes at the end.
@@ -40,42 +46,41 @@ pub(crate) enum Purpose {
     RemoveLeaf,
 }
 
+/// An entry that is open, whatever happens to its name.
+pub(crate) struct Opened(File);
+
+/// An entry whose place on the disk is known.
 pub(crate) struct Held {
-    file: File,
+    pub opened: Opened,
     /// Folded, every link on the way resolved.
     pub real_path: String,
 }
 
-/// The names of one file on its volume.
-pub(crate) struct Links {
-    pub count: u32,
-    pub file_id: (u32, u64),
+/// What only the open entry itself can tell.
+pub(crate) struct Identity {
+    pub facts: Facts,
+    /// Names the file has on its volume.
+    pub links: u32,
+    /// Unique on its volume.
+    pub file_id: u64,
 }
 
-fn open(path: &Path, purpose: Purpose) -> io::Result<File> {
-    let share_write = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    let share_all = share_write | FILE_SHARE_DELETE;
-    let look = FILE_READ_ATTRIBUTES;
-    let (access, share) = match purpose {
-        Purpose::Look => (look, share_all),
-        Purpose::EmptyFolder => (look | FILE_LIST_DIRECTORY, share_write),
-        Purpose::RemoveFolder => (look | FILE_LIST_DIRECTORY | DELETE, share_write),
-        Purpose::RemoveLeaf => (look | DELETE, share_all),
-    };
-    OpenOptions::new()
-        .access_mode(access.0)
-        .share_mode(share.0)
-        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-        .open(path)
+impl Purpose {
+    fn rights(self) -> (FILE_ACCESS_RIGHTS, FILE_SHARE_MODE) {
+        let share_write = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let share_all = share_write | FILE_SHARE_DELETE;
+        let look = FILE_READ_ATTRIBUTES;
+        match self {
+            Purpose::Look => (look, share_all),
+            Purpose::ListFolder => (look | FILE_LIST_DIRECTORY, share_all),
+            Purpose::EmptyFolder => (look | FILE_LIST_DIRECTORY, share_write),
+            Purpose::RemoveFolder => (look | FILE_LIST_DIRECTORY | DELETE, share_write),
+            Purpose::RemoveLeaf => (look | DELETE, share_all),
+        }
+    }
 }
 
 impl Held {
-    pub(crate) fn open(path: &Path, purpose: Purpose) -> io::Result<Self> {
-        let file = open(path, purpose)?;
-        let real_path = fold(&final_path(&file)?);
-        Ok(Self { file, real_path })
-    }
-
     /// Fails when the entry really is outside `boundary`, a folded real path.
     pub(crate) fn open_within(path: &Path, purpose: Purpose, boundary: &str) -> io::Result<Self> {
         let held = Self::open(path, purpose)?;
@@ -85,12 +90,66 @@ impl Held {
         Ok(held)
     }
 
-    pub(crate) fn metadata(&self) -> io::Result<Metadata> {
-        self.file.metadata()
+    pub(crate) fn open(path: &Path, purpose: Purpose) -> io::Result<Self> {
+        let opened = Opened::open(path, purpose)?;
+        let real_path = fold(&final_path(&opened.0)?);
+        Ok(Self { opened, real_path })
+    }
+}
+
+impl Opened {
+    /// A link at the end of `path` is opened itself, not followed.
+    pub(crate) fn open(path: &Path, purpose: Purpose) -> io::Result<Self> {
+        let (access, share) = purpose.rights();
+        OpenOptions::new()
+            .access_mode(access.0)
+            .share_mode(share.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(path)
+            .map(Self)
     }
 
-    pub(crate) fn has_other_names(&self) -> bool {
-        links(&self.file).is_ok_and(|links| links.count > 1)
+    /// The entry `name` of this folder. No link is followed, so it really is in
+    /// here, wherever that is.
+    pub(crate) fn entry(&self, name: &[u16], purpose: Purpose) -> io::Result<Self> {
+        let (access, share) = purpose.rights();
+        folder::open_inside(&self.0, name, access, share).map(Self)
+    }
+
+    /// Calls `on_entry` for everything in this folder.
+    pub(crate) fn visit(&self, on_entry: impl FnMut(&[u16], Facts)) -> io::Result<()> {
+        folder::visit(&self.0, on_entry)
+    }
+
+    pub(crate) fn identity(&self) -> io::Result<Identity> {
+        let mut found = FILE_ALL_INFORMATION::default();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        // SAFETY: the handle is open and synchronous, and the structure carries its size.
+        let status = unsafe {
+            NtQueryInformationFile(
+                HANDLE(self.0.as_raw_handle()),
+                &mut status_block,
+                (&raw mut found).cast(),
+                size_of_val(&found) as u32,
+                FileAllInformation,
+            )
+        };
+        // Only the name at the end does not fit.
+        if status.is_err() && status != STATUS_BUFFER_OVERFLOW {
+            return Err(status_error(status));
+        }
+        Ok(Identity {
+            facts: Facts {
+                attributes: found.BasicInformation.FileAttributes,
+                size: found.StandardInformation.EndOfFile.cast_unsigned(),
+                allocated: found.StandardInformation.AllocationSize.cast_unsigned(),
+                created: found.BasicInformation.CreationTime.cast_unsigned(),
+                modified: found.BasicInformation.LastWriteTime.cast_unsigned(),
+                reparse_tag: 0,
+            },
+            links: found.StandardInformation.NumberOfLinks,
+            file_id: found.InternalInformation.IndexNumber.cast_unsigned(),
+        })
     }
 
     /// Removes the entry, a folder only when it is empty.
@@ -99,7 +158,7 @@ impl Held {
             | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
             | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0;
         let disposition = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_INFO_EX_FLAGS(flags) };
-        match set(&self.file, FileDispositionInfoEx, &disposition) {
+        match set(&self.0, FileDispositionInfoEx, &disposition) {
             Err(error) if is_unsupported(&error) => self.remove_the_old_way(),
             result => result,
         }
@@ -109,13 +168,13 @@ impl Held {
     /// lose the attribute first, and gets it back when it stays anyway.
     fn remove_the_old_way(&self) -> io::Result<()> {
         let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        let result = set(&self.file, FileDispositionInfo, &disposition);
-        let attributes = self.metadata()?.file_attributes();
+        let result = set(&self.0, FileDispositionInfo, &disposition);
+        let attributes = self.identity()?.facts.attributes;
         if result.is_ok() || attributes & FILE_ATTRIBUTE_READONLY.0 == 0 {
             return result;
         }
         self.set_attributes(FILE_ATTRIBUTE_NORMAL.0)?;
-        let retried = set(&self.file, FileDispositionInfo, &disposition);
+        let retried = set(&self.0, FileDispositionInfo, &disposition);
         if retried.is_err() {
             let _ = self.set_attributes(attributes);
         }
@@ -126,7 +185,7 @@ impl Held {
         // SAFETY: the handle is open, and the new one is owned by `writable` alone.
         let writable = unsafe {
             let handle = ReOpenFile(
-                HANDLE(self.file.as_raw_handle()),
+                HANDLE(self.0.as_raw_handle()),
                 FILE_WRITE_ATTRIBUTES.0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -138,25 +197,6 @@ impl Held {
         let basic = FILE_BASIC_INFO { FileAttributes: attributes, ..Default::default() };
         set(&writable, FileBasicInfo, &basic)
     }
-}
-
-/// How many names the file at `path` has.
-pub(crate) fn links_of(path: &Path) -> io::Result<Links> {
-    links(&open(path, Purpose::Look)?)
-}
-
-/// Whether the entry is a link, asked of the entry itself.
-pub(crate) fn leads_elsewhere(held: &Held) -> io::Result<bool> {
-    held.metadata().map(|metadata| is_link(&metadata))
-}
-
-fn links(file: &File) -> io::Result<Links> {
-    let mut found = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle is open and the out pointer is valid.
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut found) }
-        .map_err(|error| system_error(&error))?;
-    let index = (u64::from(found.nFileIndexHigh) << 32) | u64::from(found.nFileIndexLow);
-    Ok(Links { count: found.nNumberOfLinks, file_id: (found.dwVolumeSerialNumber, index) })
 }
 
 fn set<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, value: &T) -> io::Result<()> {

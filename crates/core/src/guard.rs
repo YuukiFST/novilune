@@ -4,7 +4,7 @@ use std::path::{Component, Path, Prefix};
 
 use anyhow::{Context, bail};
 
-use crate::handle::{Held, Purpose, leads_elsewhere};
+use crate::handle::{Held, Purpose};
 use crate::paths::{SystemPaths, fold, is_below, resolved, verbatim};
 use crate::projects;
 
@@ -74,7 +74,7 @@ impl Guard {
         let unreadable = || format!("\"{}\" could not be read", dir.display());
         // Verbatim as in the removal: without it "cache." would mean "cache".
         let held = Held::open(&verbatim(dir), Purpose::Look).with_context(unreadable)?;
-        if leads_elsewhere(&held).with_context(unreadable)? {
+        if held.opened.identity().with_context(unreadable)?.facts.is_link() {
             bail!("\"{}\" is a link to another place", dir.display());
         }
         let (written, real) = (fold(dir), held.real_path);

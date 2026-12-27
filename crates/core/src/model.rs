@@ -69,6 +69,14 @@ impl Group {
             Group::Deep => "deep",
         }
     }
+
+    /// The group of the item with this key, in any case.
+    pub fn of_key(key: &str) -> Option<Self> {
+        let prefix = key.split('/').next()?.to_lowercase();
+        // The keys of projects say `project/rust/...`.
+        let slug = if prefix == "project" { "projects" } else { &prefix };
+        Self::ALL.into_iter().find(|group| group.slug() == slug)
+    }
 }
 
 /// What the user pays for removing an item.
@@ -202,6 +210,8 @@ pub struct Artifact {
     pub ecosystem: &'static str,
     /// Days since a file of the project or of its build output last changed.
     pub idle_days: Option<u32>,
+    /// What each output held when it was found.
+    pub(crate) sizes: Vec<(PathBuf, Tally)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

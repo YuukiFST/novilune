@@ -36,7 +36,7 @@ impl Session {
     }
 
     pub fn scan(&self, filter: &Filter) -> anyhow::Result<ExitCode> {
-        let mut items = catalog::discover(&self.paths, &self.settings, &self.cancel);
+        let mut items = self.discover(filter);
         if !filter.only.is_empty() {
             items = named(items, &filter.only)?;
         }
@@ -47,7 +47,7 @@ impl Session {
     }
 
     pub fn clean(&self, filter: &Filter, is_confirmed: bool) -> anyhow::Result<ExitCode> {
-        let items = catalog::discover(&self.paths, &self.settings, &self.cancel);
+        let items = self.discover(filter);
         let chosen = if filter.only.is_empty() {
             items.into_iter().filter(|item| self.is_chosen(item, filter)).collect()
         } else {
@@ -78,6 +78,21 @@ impl Session {
             return Ok(ExitCode::from(ALL_IN_USE));
         }
         Ok(ExitCode::SUCCESS)
+    }
+
+    /// Leaves out the groups that `filter` cannot choose from: looking for
+    /// projects reads whole drives.
+    fn discover(&self, filter: &Filter) -> Vec<Item> {
+        let is_wanted = |group: &Group| {
+            let has_key = |key: &String| Group::of_key(key) == Some(*group);
+            if filter.only.is_empty() {
+                filter.groups.is_empty() || filter.groups.contains(group)
+            } else {
+                filter.only.iter().any(has_key)
+            }
+        };
+        let groups: Vec<Group> = Group::ALL.into_iter().filter(is_wanted).collect();
+        catalog::discover(&self.paths, &self.settings, &groups, &self.cancel)
     }
 
     fn is_chosen(&self, item: &Item, filter: &Filter) -> bool {

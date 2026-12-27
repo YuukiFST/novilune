@@ -1,8 +1,10 @@
 //! The one recursive walk behind both measuring and removing.
 
 use std::collections::HashMap;
-use std::fs::{self, Metadata};
+use std::ffi::OsString;
+use std::fs::Metadata;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -13,7 +15,8 @@ use rayon::prelude::*;
 use crate::folder::{self, Facts};
 use crate::handle::{Held, Identity, Opened, Purpose};
 use crate::model::{Cancel, Tally};
-use crate::paths::{SANDBOX_VARIABLE, fold, is_below};
+use crate::paths::{SANDBOX_VARIABLE, fold, is_below, verbatim};
+use crate::projects::activity::{self, Witness};
 
 pub(crate) const ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub(crate) const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -48,43 +51,32 @@ pub(crate) fn subfolders(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = list(dir) else {
         return Vec::new();
     };
-    entries
-        .into_iter()
-        .filter(|entry| entry.is_dir() && !entry.is_link())
-        .map(|entry| entry.path)
-        .collect()
+    entries.into_iter().filter(Entry::is_real_dir).map(|entry| dir.join(entry.name)).collect()
 }
 
 pub(crate) struct Entry {
-    pub path: PathBuf,
-    pub metadata: Metadata,
+    pub name: OsString,
+    pub facts: Facts,
 }
 
 impl Entry {
-    pub(crate) fn read(path: PathBuf) -> io::Result<Self> {
-        let metadata = fs::symlink_metadata(&path)?;
-        Ok(Self { path, metadata })
-    }
-
     pub(crate) fn is_dir(&self) -> bool {
-        self.metadata.file_attributes() & ATTRIBUTE_DIRECTORY != 0
+        self.facts.is_dir()
     }
 
-    pub(crate) fn is_link(&self) -> bool {
-        is_link(&self.metadata)
+    pub(crate) fn is_real_dir(&self) -> bool {
+        self.facts.is_dir() && !self.facts.is_link()
     }
 }
 
-/// Folder listing with the metadata Windows returns along with the names.
+/// Everything in `dir`, which may be a link to another folder.
 pub(crate) fn list(dir: &Path) -> io::Result<Vec<Entry>> {
-    let entries = fs::read_dir(dir)?;
-    Ok(entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let metadata = entry.metadata().ok()?;
-            Some(Entry { path: entry.path(), metadata })
-        })
-        .collect())
+    let mut entries = Vec::new();
+    let listed = Opened::open_target(&verbatim(dir))?.visit(|name, facts| {
+        entries.push(Entry { name: OsString::from_wide(name), facts });
+    });
+    // What was listed before an error still counts.
+    if entries.is_empty() { listed.map(|()| entries) } else { Ok(entries) }
 }
 
 pub(crate) enum Mode<'a> {
@@ -104,6 +96,8 @@ pub(crate) struct Walker<'a> {
     pub boundary: String,
     /// Names met so far of each file that has several.
     names_met: Mutex<HashMap<u64, u32>>,
+    /// Told about every file met while measuring.
+    pub witness: Option<&'a Witness>,
 }
 
 struct Found {
@@ -115,6 +109,8 @@ struct Found {
 struct Place {
     folder: Opened,
     path: Option<String>,
+    /// Holds what the user saved, as far as its name or one above it tells.
+    is_save_folder: bool,
 }
 
 /// Enough that handing them to another thread costs nothing beside the work.
@@ -140,6 +136,7 @@ impl<'a> Walker<'a> {
             keep: Vec::new(),
             boundary: String::new(),
             names_met: Mutex::default(),
+            witness: None,
         }
     }
 
@@ -195,7 +192,8 @@ impl<'a> Walker<'a> {
                 folder
             }
         };
-        Ok(Place { folder, path: (!self.keep.is_empty()).then(|| fold(dir)) })
+        let path = (!self.keep.is_empty()).then(|| fold(dir));
+        Ok(Place { folder, path, is_save_folder: false })
     }
 
     /// The subfolder `found` of `place`. While it is held to be removed, no
@@ -212,7 +210,9 @@ impl<'a> Walker<'a> {
                 folder
             }
         };
-        Ok(Place { folder, path: place.path_of(&found.name) })
+        let is_save_folder = self.witness.is_some()
+            && (place.is_save_folder || activity::is_save_folder(&found.name));
+        Ok(Place { folder, path: place.path_of(&found.name), is_save_folder })
     }
 
     fn folder(&self, place: &Place, facts: Facts) -> Tally {
@@ -238,6 +238,13 @@ impl<'a> Walker<'a> {
                 return;
             }
             let is_folder = facts.is_dir() && !facts.is_link();
+            // Here, so that what was listed before an error still counts.
+            if let Some(witness) = self.witness
+                && !facts.is_dir()
+                && !facts.is_link()
+            {
+                witness.saw(name, facts.modified, place.is_save_folder);
+            }
             let group = if is_folder { &mut folders } else { &mut files };
             group.push(Found { name: name.into(), facts });
         });
@@ -319,12 +326,11 @@ impl<'a> Walker<'a> {
         if bytes == 0 || (bytes < LARGE_FILE && *has_linked_files == Some(false)) {
             return bytes;
         }
-        let asked = place.folder.entry(&found.name, Purpose::Look).and_then(|file| file.identity());
-        let Ok(identity) = asked else {
+        let Ok((links, file_id)) = place.folder.names_of(&found.name) else {
             return bytes;
         };
-        has_linked_files.get_or_insert(identity.links > 1);
-        self.bytes_once(&Identity { facts, ..identity })
+        has_linked_files.get_or_insert(links > 1);
+        self.bytes_once(&Identity { facts, links, file_id })
     }
 
     /// A file with several names counts once, when all of them are in here.
@@ -375,7 +381,7 @@ fn is_empty(folder: &Opened) -> bool {
 }
 
 /// In the 100 ns units Windows counts since 1601.
-fn file_time(time: SystemTime) -> Option<u64> {
+pub(crate) fn file_time(time: SystemTime) -> Option<u64> {
     const UNIX_EPOCH_IN_WINDOWS: u64 = 116_444_736_000_000_000;
     let since_epoch = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
     let ticks = u64::try_from(since_epoch.as_nanos() / 100).ok()?;

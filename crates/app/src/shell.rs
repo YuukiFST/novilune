@@ -18,7 +18,7 @@ use crate::projects_view::ProjectsView;
 use crate::session::Session;
 use crate::settings_view::SettingsView;
 use crate::sky_view::SkyView;
-use crate::{theme, ui};
+use crate::{marks, theme, ui};
 
 actions!(
     novilune,
@@ -111,6 +111,8 @@ pub struct CleanRequested(pub Option<Group>);
 
 impl Shell {
     pub fn new(paths: SystemPaths, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        marks::mark("window");
+        window.on_next_frame(|_, _| marks::mark("first_frame"));
         let session = cx.new(|cx| Session::new(paths, cx));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         let sky = cx.new(|_| SkyView::new());

@@ -1,0 +1,86 @@
+{
+  "buckets": {
+    "da0c2932f16e": {
+      "env": {
+        "arch": "x64",
+        "cores": 12,
+        "cpu": "AMD Ryzen 5 5500",
+        "memGB": 16,
+        "platform": "win32",
+        "profile": "release"
+      },
+      "metrics": {
+        "clean.remove_us": {
+          "better": "lower",
+          "date": "2026-12-27T14:49:09.419Z",
+          "first": {
+            "date": "2026-12-27T14:49:09.419Z",
+            "median": 3667442,
+            "noise": 557217.4188,
+            "ref": "fef4e1a-dirty"
+          },
+          "median": 3667442,
+          "noise": 557217.4188,
+          "ref": "fef4e1a-dirty",
+          "samples": [
+            3229019,
+            3291604,
+            3667442,
+            3759445,
+            5501982,
+            4084815,
+            3328251
+          ],
+          "unit": "us"
+        },
+        "scan.all_us": {
+          "better": "lower",
+          "date": "2026-12-27T14:49:50.877Z",
+          "first": {
+            "date": "2026-12-27T14:49:09.419Z",
+            "median": 314244,
+            "noise": 25090.0398,
+            "ref": "fef4e1a-dirty"
+          },
+          "median": 131908,
+          "noise": 19936.5222,
+          "ref": "fef4e1a-dirty",
+          "samples": [
+            155939,
+            126065,
+            134501,
+            159716,
+            113553,
+            131908,
+            118461
+          ],
+          "unit": "us"
+        },
+        "scan.first_result_us": {
+          "better": "lower",
+          "date": "2026-12-27T14:49:50.877Z",
+          "first": {
+            "date": "2026-12-27T14:49:09.419Z",
+            "median": 156113,
+            "noise": 10020.893399999999,
+            "ref": "fef4e1a-dirty"
+          },
+          "median": 67330,
+          "noise": 4280.2662,
+          "ref": "fef4e1a-dirty",
+          "samples": [
+            70217,
+            94010,
+            67321,
+            94593,
+            65903,
+            67330,
+            55986
+          ],
+          "unit": "us"
+        }
+      }
+    }
+  },
+  "version": 1
+}

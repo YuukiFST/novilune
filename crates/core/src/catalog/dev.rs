@@ -148,8 +148,8 @@ fn deno_caches(machine: &Machine) -> Vec<PathBuf> {
     let databases = walk::list(&deno).unwrap_or_default().into_iter();
     caches.extend(
         databases
-            .filter(|entry| !entry.is_dir() && file_name(&entry.path).contains("_cache_v"))
-            .map(|entry| entry.path),
+            .filter(|entry| !entry.is_dir() && entry.name.to_string_lossy().contains("_cache_v"))
+            .map(|entry| deno.join(entry.name)),
     );
     caches
 }
@@ -297,15 +297,16 @@ fn editors(machine: &Machine) -> [Draft; 2] {
 fn agent_leftovers(machine: &Machine) -> [Draft; 2] {
     let user = &machine.paths.user;
     // opencode copies its service binary once per process id.
-    let stale_binaries = walk::list(&user.join(".cache\\opencode"))
+    let opencode = user.join(".cache\\opencode");
+    let stale_binaries = walk::list(&opencode)
         .unwrap_or_default()
         .into_iter()
         .filter(|entry| !entry.is_dir())
         .filter(|entry| {
-            opencode_service_pid(&file_name(&entry.path))
+            opencode_service_pid(&entry.name.to_string_lossy())
                 .is_some_and(|pid| !machine.processes.has_pid(pid))
         })
-        .map(|entry| entry.path);
+        .map(|entry| opencode.join(entry.name));
     [
         dev(
             "opencode",

@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rayon::prelude::*;
+
 use super::chromium::{self, CACHES};
 use super::{Draft, Machine, below, file_name};
 use crate::model::{Cost, Group, Item, Text};
@@ -8,7 +10,10 @@ use crate::walk;
 use crate::win::{self, Hive};
 
 pub(super) fn items(machine: &Machine) -> Vec<Item> {
-    let mut apps = chromium::caches_by_app(machine);
+    let (mut apps, (updaters, installers)) = rayon::join(
+        || chromium::caches_by_app(machine),
+        || rayon::join(|| updaters(machine), || browser_installers(machine)),
+    );
     for (name, caches) in other_apps(machine) {
         apps.entry(name.to_owned()).or_default().extend(caches);
     }
@@ -25,11 +30,7 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
         .cost(Cost::Rebuild)
         .trees(caches)
     });
-    machine.collect(drafts.chain([
-        updaters(machine),
-        browser_installers(machine),
-        unity_downloads(machine),
-    ]))
+    machine.collect(drafts.chain([updaters, installers, unity_downloads(machine)]))
 }
 
 fn other_apps(machine: &Machine) -> Vec<(&'static str, Vec<PathBuf>)> {
@@ -147,18 +148,19 @@ fn updaters(machine: &Machine) -> Draft {
 /// Chromium keeps the archive it was installed from in each version folder;
 /// newer releases delete it themselves.
 fn browser_installers(machine: &Machine) -> Draft {
-    let archives = walk::subfolders(&machine.paths.local)
-        .into_iter()
-        .flat_map(|vendor| {
+    let archives: Vec<PathBuf> = walk::subfolders(&machine.paths.local)
+        .into_par_iter()
+        .flat_map_iter(|vendor| {
             let mut products = walk::subfolders(&vendor);
             products.push(vendor);
             products
         })
-        .flat_map(|product| walk::subfolders(&product.join("Application")))
+        .flat_map_iter(|product| walk::subfolders(&product.join("Application")))
         .map(|version| version.join("Installer"))
         .filter(|installer| installer.join("setup.exe").is_file())
         .map(|installer| installer.join("chrome.7z"))
-        .filter(|archive| is_older_than(WEEK, archive));
+        .filter(|archive| is_older_than(WEEK, archive))
+        .collect();
     Draft::new(
         Group::Apps,
         "browser-installers",

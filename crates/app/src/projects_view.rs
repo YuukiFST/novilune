@@ -71,7 +71,9 @@ impl ProjectsView {
         match self.sort {
             // The session keeps the largest first.
             Sort::Size => {}
-            Sort::Name => rows.sort_by_key(|(_, artifact)| project_name(artifact).to_lowercase()),
+            Sort::Name => {
+                rows.sort_by_cached_key(|(_, artifact)| project_name(artifact).to_lowercase());
+            }
             Sort::Idle => rows.sort_by_key(|(_, artifact)| std::cmp::Reverse(artifact.idle_days)),
         }
         rows.into_iter().map(|(index, _)| index).collect()

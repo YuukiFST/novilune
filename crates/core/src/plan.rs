@@ -2,13 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::model::{Group, Item, Sweep};
+use crate::model::{Group, Item, Sweep, Tally};
 use crate::paths::fold;
 
 pub(crate) struct PlannedSweep {
     pub sweep: Sweep,
     /// Folded paths inside the sweep that belong to another item.
     pub keep: Vec<String>,
+    /// What it holds, when finding it already told.
+    pub known: Option<Tally>,
 }
 
 struct Claim<'a> {
@@ -71,9 +73,22 @@ pub(crate) fn without_overlap(items: &[Item]) -> Vec<Vec<PlannedSweep>> {
 
     let mut plans: Vec<Vec<PlannedSweep>> = items.iter().map(|_| Vec::new()).collect();
     for claim in claims.into_iter().filter(|claim| !claim.is_dropped) {
-        plans[claim.item].push(PlannedSweep { sweep: claim.sweep.clone(), keep: claim.keep });
+        let known = known_size(&items[claim.item], claim.sweep).filter(|_| claim.keep.is_empty());
+        plans[claim.item].push(PlannedSweep {
+            sweep: claim.sweep.clone(),
+            keep: claim.keep,
+            known,
+        });
     }
     plans
+}
+
+fn known_size(item: &Item, sweep: &Sweep) -> Option<Tally> {
+    let Sweep::Tree { path } = sweep else {
+        return None;
+    };
+    let sizes = &item.artifact.as_ref()?.sizes;
+    sizes.iter().find(|(output, _)| output == path).map(|(_, tally)| *tally)
 }
 
 fn enclosing(path: &str, include_self: bool, folders: &HashMap<String, usize>) -> Vec<usize> {

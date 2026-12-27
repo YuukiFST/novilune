@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{Cost, Text};
 use crate::paths::verbatim;
-use crate::walk::{self, Entry};
+use crate::walk;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Ecosystem {
@@ -260,14 +260,11 @@ impl Listing {
     pub(crate) fn read(dir: &Path) -> Option<Self> {
         let mut listing = Self { dir: dir.to_path_buf(), files: Vec::new(), folders: Vec::new() };
         for entry in walk::list(&verbatim(dir)).ok()? {
-            let Some(name) = entry.path.file_name() else {
-                continue;
-            };
-            let lowercase = name.to_string_lossy().to_lowercase();
+            let lowercase = entry.name.to_string_lossy().to_lowercase();
             if !entry.is_dir() {
                 listing.files.push(lowercase);
-            } else if !entry.is_link() {
-                listing.folders.push((lowercase, name.to_os_string()));
+            } else if entry.is_real_dir() {
+                listing.folders.push((lowercase, entry.name));
             }
         }
         Some(listing)
@@ -339,7 +336,8 @@ impl Listing {
 }
 
 fn is_real_folder(path: &Path) -> bool {
-    Entry::read(verbatim(path)).is_ok_and(|entry| entry.is_dir() && !entry.is_link())
+    std::fs::symlink_metadata(verbatim(path))
+        .is_ok_and(|metadata| metadata.is_dir() && !walk::is_link(&metadata))
 }
 
 /// Whether `path` still is build output with its manifest beside it.

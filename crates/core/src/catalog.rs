@@ -6,9 +6,12 @@ mod edge;
 mod system;
 mod versions;
 
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use rayon::prelude::*;
 
 use crate::elevation::{is_elevated, sandbox_is_elevated};
 use crate::model::{
@@ -17,18 +20,29 @@ use crate::model::{
 use crate::paths::{SystemPaths, verbatim};
 use crate::processes::Processes;
 use crate::store::Settings;
-use crate::walk::Entry;
-use crate::{pool, projects, scan};
+use crate::{pool, projects, scan, walk};
 
 pub(crate) use deep::WINRE_AGENT_KEY;
 
-/// Every item that exists on this machine, without sizes. Read-only.
-pub fn discover(paths: &SystemPaths, settings: &Settings, cancel: &Cancel) -> Vec<Item> {
+/// A folder that two items list belongs to the group that comes first.
+const PRECEDENCE: [Group; 5] =
+    [Group::System, Group::Apps, Group::Dev, Group::Deep, Group::Projects];
+
+/// Every item of `groups` that exists on this machine, without sizes. Read-only.
+pub fn discover(
+    paths: &SystemPaths,
+    settings: &Settings,
+    groups: &[Group],
+    cancel: &Cancel,
+) -> Vec<Item> {
     let machine = Machine::new(paths, settings, cancel);
     pool::run(|| {
-        let (mut items, projects) =
-            rayon::join(|| fixed_places(&machine), || projects_of(&machine));
-        items.extend(projects);
+        let wanted = PRECEDENCE.into_par_iter().filter(|group| groups.contains(group));
+        let (mut items, drivers): (Vec<Item>, _) = rayon::join(
+            || wanted.flat_map_iter(|group| items_of(group, &machine)).collect(),
+            || groups.contains(&Group::Deep).then(|| deep::old_drivers(&machine)),
+        );
+        items.extend(drivers.into_iter().flatten());
         items
     })
 }
@@ -42,31 +56,36 @@ pub fn scan(
     on_measured: &(dyn Fn(Measured) + Sync),
 ) {
     let machine = Machine::new(paths, settings, cancel);
-    pool::run(|| {
-        let measure_places = || {
-            let places = fixed_places(&machine);
-            scan::measure(paths, places.clone(), cancel, on_measured);
-            places
-        };
-        let (places, projects) = rayon::join(measure_places, || projects_of(&machine));
-        scan::measure_beside(paths, places, projects, cancel, on_measured);
+    let (projects, places) = std::thread::scope(|scope| {
+        let projects = scope.spawn(|| pool::run_aside(|| items_of(Group::Projects, &machine)));
+        // Windows takes half a second to list them, and they share no folder
+        // with any other item.
+        scope.spawn(|| scan::measure(paths, deep::old_drivers(&machine), cancel, on_measured));
+        let places = pool::run(|| fixed_places(&machine));
+        scan::measure(paths, places.clone(), cancel, on_measured);
+        (projects.join(), places)
     });
+    let projects = projects.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    scan::measure_beside(paths, places, projects, cancel, on_measured);
 }
 
-/// Everything but projects, whose places are known without walking the disks.
+/// Everything but projects and drivers, whose places are known without walking
+/// the disks or asking Windows.
 fn fixed_places(machine: &Machine) -> Vec<Item> {
-    let ((mut items, apps), (dev, deep)) = rayon::join(
-        || rayon::join(|| system::items(machine), || apps::items(machine)),
-        || (dev::items(machine), deep::items(machine)),
-    );
-    items.extend(apps);
-    items.extend(dev);
-    items.extend(deep);
-    items
+    let fixed = PRECEDENCE.into_par_iter().filter(|group| *group != Group::Projects);
+    fixed.flat_map_iter(|group| items_of(group, machine)).collect()
 }
 
-fn projects_of(machine: &Machine) -> Vec<Item> {
-    projects::discover(machine.paths, machine.settings, &machine.processes, machine.cancel)
+fn items_of(group: Group, machine: &Machine) -> Vec<Item> {
+    match group {
+        Group::System => system::items(machine),
+        Group::Apps => apps::items(machine),
+        Group::Dev => dev::items(machine),
+        Group::Projects => {
+            projects::discover(machine.paths, machine.settings, &machine.processes, machine.cancel)
+        }
+        Group::Deep => deep::items(machine),
+    }
 }
 
 /// Everything the catalogs look at.
@@ -94,7 +113,8 @@ impl<'a> Machine<'a> {
     }
 
     fn collect(&self, drafts: impl IntoIterator<Item = Draft>) -> Vec<Item> {
-        drafts.into_iter().filter_map(|draft| draft.finish(self)).collect()
+        let drafts: Vec<Draft> = drafts.into_iter().collect();
+        drafts.into_par_iter().filter_map(|draft| draft.finish(self)).collect()
     }
 }
 
@@ -215,8 +235,8 @@ impl Draft {
 
 /// Present and not a link, or hidden from this user.
 fn may_exist(path: &Path) -> bool {
-    match Entry::read(verbatim(path)) {
-        Ok(entry) => !entry.is_link(),
+    match fs::symlink_metadata(verbatim(path)) {
+        Ok(metadata) => !walk::is_link(&metadata),
         Err(error) => error.kind() == ErrorKind::PermissionDenied,
     }
 }

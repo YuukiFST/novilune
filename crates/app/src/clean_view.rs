@@ -349,10 +349,13 @@ fn done_caption(session: &Session) -> String {
 
 /// Where the selection is, when not all of it is on the Windows drive.
 fn split_by_drive(session: &Session) -> Option<String> {
+    if session.stage != Stage::Ready {
+        return None;
+    }
     let selected = session.totals(None).selected;
     let here = session.selected_on_system_drive();
     let elsewhere = selected.saturating_sub(here);
-    if session.stage != Stage::Ready || share(elsewhere, selected) < 0.02 {
+    if share(elsewhere, selected) < 0.02 {
         return None;
     }
     if share(here, selected) < 0.02 {

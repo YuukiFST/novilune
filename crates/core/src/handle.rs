@@ -109,11 +109,34 @@ impl Opened {
             .map(Self)
     }
 
+    /// The folder at `path`, or the one a link at its end leads to.
+    pub(crate) fn open_target(path: &Path) -> io::Result<Self> {
+        let (access, share) = Purpose::ListFolder.rights();
+        OpenOptions::new()
+            .access_mode(access.0)
+            .share_mode(share.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+            .map(Self)
+    }
+
     /// The entry `name` of this folder. No link is followed, so it really is in
     /// here, wherever that is.
     pub(crate) fn entry(&self, name: &[u16], purpose: Purpose) -> io::Result<Self> {
         let (access, share) = purpose.rights();
         folder::open_inside(&self.0, name, access, share).map(Self)
+    }
+
+    /// `(names on its volume, file id)` of the file `name` of this folder. Only
+    /// to measure: a link put in its place meanwhile may be followed.
+    pub(crate) fn names_of(&self, name: &[u16]) -> io::Result<(u32, u64)> {
+        match folder::stat_inside(&self.0, name) {
+            Ok(found) => Ok((found.NumberOfLinks, found.FileId.cast_unsigned())),
+            Err(_) => {
+                let identity = self.entry(name, Purpose::Look)?.identity()?;
+                Ok((identity.links, identity.file_id))
+            }
+        }
     }
 
     /// Calls `on_entry` for everything in this folder.

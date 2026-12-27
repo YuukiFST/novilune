@@ -7,6 +7,7 @@ mod figures;
 mod found_line;
 mod history_view;
 mod icons;
+mod marks;
 mod moon;
 mod projects_view;
 mod row;
@@ -28,6 +29,7 @@ use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*
 use novilune_core::paths::SystemPaths;
 
 fn main() -> anyhow::Result<()> {
+    marks::start();
     let paths = SystemPaths::detect()?;
     gpui_platform::application().with_assets(icons::Assets).run(move |cx: &mut App| {
         let fonts = vec![

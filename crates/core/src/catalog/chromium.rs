@@ -4,11 +4,15 @@
 //! list of apps is needed. A profile is a folder with a `Preferences` file.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
 use super::{Machine, file_name};
+use crate::folder::is_one_of;
+use crate::handle::{Opened, Purpose};
 use crate::paths::fold;
 use crate::walk;
 
@@ -117,7 +121,10 @@ pub(super) fn caches_by_app(machine: &Machine) -> BTreeMap<String, Vec<PathBuf>>
     let paths = machine.paths;
     let mut apps: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for base in [&paths.roaming, &paths.local] {
-        for data in user_data_folders(machine, base, 0) {
+        let Ok(folder) = Opened::open_target(base) else {
+            continue;
+        };
+        for data in user_data_folders(machine, base, &folder, 0) {
             let app = app_name(base, &data.dir);
             let caches = apps.entry(app).or_default();
             caches.extend(data.caches());
@@ -166,33 +173,42 @@ impl UserData {
     }
 }
 
-fn user_data_folders(machine: &Machine, dir: &Path, depth: u32) -> Vec<UserData> {
+/// `folder` is `dir`, open.
+fn user_data_folders(machine: &Machine, dir: &Path, folder: &Opened, depth: u32) -> Vec<UserData> {
     if machine.cancel.is_cancelled() {
         return Vec::new();
     }
-    let entries = walk::list(dir).unwrap_or_default();
     // One listing answers both questions: AppData has tens of thousands of folders.
-    let has_file = |name: &str| {
-        entries
-            .iter()
-            .any(|entry| !entry.is_dir() && file_name(&entry.path).eq_ignore_ascii_case(name))
-    };
-    if has_file("Local State") {
+    let (mut has_local_state, mut has_preferences) = (false, false);
+    let mut inner: Vec<Box<[u16]>> = Vec::new();
+    // What was listed before an error still counts.
+    let _ = folder.visit(|name, facts| {
+        if !facts.is_dir() {
+            has_local_state |= is_one_of(name, &["local state"]);
+            has_preferences |= is_one_of(name, &["preferences"]);
+        } else if !facts.is_link() && !is_one_of(name, NEVER_ENTERED) {
+            inner.push(name.into());
+        }
+    });
+    if has_local_state {
         return vec![UserData {
             dir: dir.to_path_buf(),
             profiles: profiles(dir),
-            is_electron: has_file("Preferences"),
+            is_electron: has_preferences,
         }];
     }
     if depth >= MAX_DEPTH {
         return Vec::new();
     }
-    entries
-        .into_par_iter()
-        .filter(|entry| entry.is_dir() && !entry.is_link())
-        .map(|entry| entry.path)
-        .filter(|folder| !NEVER_ENTERED.contains(&file_name(folder).to_lowercase().as_str()))
-        .flat_map_iter(|folder| user_data_folders(machine, &folder, depth + 1))
+    inner
+        .par_iter()
+        .flat_map_iter(|name| {
+            let Ok(subfolder) = folder.entry(name, Purpose::ListFolder) else {
+                return Vec::new();
+            };
+            let path = dir.join(OsString::from_wide(name));
+            user_data_folders(machine, &path, &subfolder, depth + 1)
+        })
         .collect()
 }
 

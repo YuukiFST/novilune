@@ -15,6 +15,7 @@ use novilune_core::model::{
 use novilune_core::paths::SystemPaths;
 use novilune_core::store::{Run, Settings, Store};
 
+use crate::marks;
 use crate::row::{Row, RowState, Totals};
 
 const BATCH: Duration = Duration::from_millis(33);
@@ -201,6 +202,8 @@ impl Session {
         });
         self.follow(events, generation, cx, Self::add_measured, |this, _| {
             this.stage = Stage::Ready;
+            marks::mark("scan_ready");
+            marks::done();
         });
     }
 
@@ -393,6 +396,7 @@ impl Session {
 
     fn add_measured(&mut self, batch: Vec<Measured>) {
         if self.rows.is_empty() {
+            marks::mark("first_results");
             self.listed_at = Instant::now();
         }
         for Measured { item, tally } in batch {

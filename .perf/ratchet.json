@@ -1,0 +1,8 @@
+{
+  "profile": "release",
+  "metrics": [
+    { "id": "scan.all_us", "command": "target\\release\\examples\\perf.exe scan", "pick": "scan_us", "unit": "us", "better": "lower", "runs": 7 },
+    { "id": "scan.first_result_us", "command": "target\\release\\examples\\perf.exe scan", "pick": "first_result_us", "unit": "us", "better": "lower", "runs": 7 },
+    { "id": "clean.remove_us", "command": "target\\release\\examples\\perf.exe clean", "pick": "clean_us", "unit": "us", "better": "lower", "runs": 7 }
+  ]
+}

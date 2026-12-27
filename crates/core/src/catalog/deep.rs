@@ -17,10 +17,17 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
     drafts.extend(update_leftovers(machine));
     drafts.push(edge::old_versions(machine));
     if !machine.paths.sandboxed {
-        drafts.extend(drivers::superseded(machine.paths).iter().map(old_driver));
         drafts.push(component_store());
     }
     machine.collect(drafts)
+}
+
+pub(super) fn old_drivers(machine: &Machine) -> Vec<Item> {
+    if machine.paths.sandboxed {
+        return Vec::new();
+    }
+    let superseded = drivers::superseded(machine.paths);
+    machine.collect(superseded.iter().map(old_driver))
 }
 
 fn recycle_bin(machine: &Machine, drive: &Path) -> Draft {

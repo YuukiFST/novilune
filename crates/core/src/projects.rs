@@ -1,6 +1,6 @@
 //! Finds regenerable build output inside projects.
 
-mod activity;
+pub(crate) mod activity;
 mod rules;
 
 use std::collections::BTreeMap;
@@ -154,6 +154,7 @@ fn project_item(
             project: project.to_path_buf(),
             ecosystem: ecosystem.label(),
             idle_days,
+            sizes: activity.sizes,
         }),
     }
 }

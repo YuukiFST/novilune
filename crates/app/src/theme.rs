@@ -23,6 +23,8 @@ pub const CONTROL_EDGE: Rgba = hex(0x6B6862);
 pub const TEXT: Rgba = hex(0xECE8DF);
 pub const TEXT_SECONDARY: Rgba = hex(0xA8A49B);
 pub const TEXT_MUTED: Rgba = hex(0x86827A);
+/// The second line of a row, which may lie on moonlight.
+pub const TEXT_ON_LIGHT: Rgba = hex(0x969288);
 
 pub const MOONLIGHT: Rgba = hex(0xECE8DF);
 pub const MOONLIGHT_HOVER: Rgba = hex(0xFFFDF6);
@@ -55,7 +57,7 @@ pub const GUTTER: Pixels = px(24.0);
 /// The column of the moon and its number gives way to the list in a narrow window.
 pub fn hero_width(window: &Window) -> Pixels {
     let shared = window.viewport_size().width - SIDEBAR_WIDTH;
-    (shared * 0.41).clamp(px(348.0), px(436.0))
+    (shared * 0.41).clamp(px(312.0), px(520.0))
 }
 
 /// The moon and the number under it share this axis.

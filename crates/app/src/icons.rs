@@ -37,6 +37,7 @@ icons! {
     Shield => "shield.svg",
     Plus => "plus.svg",
     Close => "x.svg",
+    Prohibit => "prohibit.svg",
     Copy => "copy.svg",
     Warning => "warning.svg",
 }

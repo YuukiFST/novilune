@@ -19,8 +19,10 @@ No nebulae, no planets, no space decoration on other pages.
 ## Light as quantity
 
 Light always measures something.
-The veil behind a row is as wide as the item is large within its group, and drains while the item is cleaned.
+The thread of light under a row is as long as the item is large within its group, and drains while the item is cleaned.
+It never crosses the words with a visible edge.
 A tile on the disk map is brighter the larger it is.
+A bar in the history is split by group, the largest first and brightest.
 Decoration that measures nothing does not go in.
 
 ## Motion
@@ -49,7 +51,8 @@ All in `crates/app/src/theme.rs`.
 
 - Every list row is 46 px, and checkbox, status and size sit in fixed lanes, so they line up on every row.
 - The column of the moon narrows before the list does.
-- One primary button per page.
+- One primary button per page. While something selected is left after a cleaning, it offers that; otherwise it steps back.
+- What cannot be ticked shows why in the place of its box: a shield, a tick, or a stop sign for what the user asked never to clean.
 - The permanent question opens over the list, so the copper moon stays in sight.
 - A page title carries its state in the line below, instead of cards with totals.
 
@@ -57,4 +60,5 @@ All in `crates/app/src/theme.rs`.
 
 - English and Brazilian Portuguese side by side in the code, through `Session::tr`.
 - Say what happens to the user, not to the system: "downloads again", "rebuilds itself", "permanent".
+- A cleaning that was stopped or failed never says "clean". It says what is left.
 - No exclamation marks and no scare words.

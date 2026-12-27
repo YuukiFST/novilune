@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use super::{Draft, Machine, edge};
-use crate::drivers;
+use super::{Draft, Machine, edge, file_name};
 use crate::model::{Cost, Group, Item, Text, Tool};
+use crate::{drivers, walk};
 
 pub(crate) const WINRE_AGENT_KEY: &str = "deep/winre-agent";
 
@@ -59,7 +59,11 @@ fn downloads(machine: &Machine) -> Vec<Draft> {
             "Hugging Face",
             "Downloaded AI models and datasets. Programs download them again when used.",
             "Modelos de IA e datasets baixados. Os programas baixam de novo quando usarem.",
-            user.join(".cache\\huggingface\\hub"),
+            machine
+                .folder_from_env("HF_HOME")
+                .map(|home| home.join("hub"))
+                .filter(|hub| holds_models(hub))
+                .unwrap_or_else(|| user.join(".cache\\huggingface\\hub")),
         ),
         download(
             "datalab",
@@ -83,6 +87,14 @@ fn downloads(machine: &Machine) -> Vec<Draft> {
             user.join(".cache\\opencode\\npm"),
         ),
     ]
+}
+
+/// The layout Hugging Face gives its folder, wherever the user put it.
+fn holds_models(hub: &Path) -> bool {
+    walk::subfolders(hub).iter().any(|folder| {
+        let name = file_name(folder);
+        name.starts_with("models--") || name.starts_with("datasets--")
+    })
 }
 
 fn update_leftovers(machine: &Machine) -> [Draft; 2] {

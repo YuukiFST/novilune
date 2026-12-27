@@ -163,13 +163,15 @@ impl RenderOnce for Button {
             .relative()
             .overflow_hidden()
             .rounded(if tall { px(12.0) } else { theme::RADIUS_CONTROL })
-            .bg(fill)
-            .text_color(ink)
+            .map(|this| match self.disabled {
+                true => this.bg(theme::veil(0.06)).text_color(theme::TEXT_SECONDARY),
+                false => this.bg(fill).text_color(ink),
+            })
             .text_size(if tall { px(14.0) } else { theme::TEXT_BODY })
             .font_weight(gpui::FontWeight::MEDIUM)
             .whitespace_nowrap()
             .map(|this| match self.disabled {
-                true => this.opacity(0.38),
+                true => this,
                 false => this
                     .cursor_pointer()
                     .hover(|style| match bright {

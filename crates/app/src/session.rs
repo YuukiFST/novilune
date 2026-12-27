@@ -15,7 +15,7 @@ use novilune_core::model::{
 use novilune_core::paths::SystemPaths;
 use novilune_core::store::{Run, Settings, Store};
 
-use crate::row::{Mark, Row, RowState, Totals};
+use crate::row::{Row, RowState, Totals};
 
 const BATCH: Duration = Duration::from_millis(33);
 
@@ -27,6 +27,13 @@ pub enum Stage {
     Done,
 }
 
+/// What went wrong in one sentence, and what Windows said about it.
+#[derive(Clone)]
+pub struct Notice {
+    pub text: String,
+    pub detail: String,
+}
+
 pub struct Session {
     pub paths: SystemPaths,
     pub settings: Settings,
@@ -36,11 +43,17 @@ pub struct Session {
     /// Size of the selection the current or last cleaning started with.
     pub planned: u64,
     pub failures: usize,
+    pub was_stopped: bool,
+    freed_by_group: HashMap<Group, u64>,
     pub took: Duration,
+    /// When the last cleaning ended.
+    pub finished_at: Instant,
     pub space: Option<Space>,
+    /// Free bytes on the Windows drive when the last cleaning began.
+    pub free_before: u64,
     pub history: Vec<Run>,
     /// Shown until the next action: what failed and what to do about it.
-    pub notice: Option<String>,
+    pub notice: Option<Notice>,
     /// When the list on screen was last built, for its entrance.
     pub listed_at: Instant,
     store: Store,
@@ -55,12 +68,16 @@ impl Session {
             settings: store.settings(),
             history: store.history(),
             space: disk::space(&paths.system_drive).ok(),
+            free_before: 0,
             paths,
             stage: Stage::Scanning,
             rows: Vec::new(),
             freed: Tally::default(),
             planned: 0,
             failures: 0,
+            was_stopped: false,
+            freed_by_group: HashMap::new(),
+            finished_at: Instant::now(),
             took: Duration::ZERO,
             notice: None,
             listed_at: Instant::now(),
@@ -94,34 +111,36 @@ impl Session {
             if group.is_some_and(|group| group != row.item.group) {
                 continue;
             }
+            if matches!(row.state, RowState::Cleaned(_) | RowState::Kept) {
+                continue;
+            }
             totals.items += 1;
-            totals.found += row.bytes();
+            totals.found += row.left();
             totals.selectable_items += row.selectable() as usize;
             if row.picked() {
-                totals.selected += row.bytes();
+                totals.selected += row.left();
                 totals.selected_items += 1;
             }
         }
         totals
     }
 
-    /// Share of the junk that is still there: the lit part of the moon.
+    /// Share of the junk that is selected and still there: the lit part of the moon.
     pub fn lit_share(&self) -> f32 {
-        let totals = self.totals(None);
-        match self.stage {
-            Stage::Scanning | Stage::Ready => share(totals.selected, totals.found),
-            Stage::Cleaning | Stage::Done => {
-                let left = self.planned.saturating_sub(self.freed.bytes);
-                share(left, self.planned) * share(self.planned, totals.found)
-            }
-        }
+        let wanted = self.rows.iter().filter(|row| row.state != RowState::Kept);
+        let found = wanted.map(Row::bytes).sum();
+        let lit = |row: &&Row| row.selected && row.item.blocker.is_none();
+        share(self.rows.iter().filter(lit).map(Row::left).sum(), found)
     }
 
-    /// Nothing worth removing is left, or the last cleaning took nearly all of it.
+    /// Nothing worth removing is left, or a cleaning took everything it was given.
     pub fn spotless(&self) -> bool {
         match self.stage {
             Stage::Ready => self.totals(None).found == 0,
-            Stage::Done => share(self.freed.bytes, self.planned) > 0.9,
+            Stage::Done => {
+                let untouched = self.freed.files == 0 && self.freed.bytes == 0;
+                !untouched && self.failures == 0 && self.totals(None).selected_items == 0
+            }
             Stage::Scanning | Stage::Cleaning => false,
         }
     }
@@ -140,14 +159,15 @@ impl Session {
             }
             Action::Run(_) => true,
         };
-        self.rows.iter().filter(|row| row.picked()).filter(on_drive).map(Row::bytes).sum()
+        self.rows.iter().filter(|row| row.picked()).filter(on_drive).map(Row::left).sum()
     }
 
-    /// Bytes behind the administrator prompt.
+    /// Recommended bytes behind the administrator prompt.
     pub fn locked_bytes(&self) -> u64 {
         self.rows
             .iter()
-            .filter(|row| row.item.blocker == Some(Blocker::NeedsAdmin))
+            .filter(|row| row.item.blocker == Some(Blocker::NeedsAdmin) && row.item.recommended)
+            .filter(|row| row.state != RowState::Kept)
             .map(Row::bytes)
             .sum()
     }
@@ -167,7 +187,9 @@ impl Session {
         let generation = self.begin(Stage::Scanning);
         self.rows.clear();
         self.freed = Tally::default();
+        self.freed_by_group.clear();
         self.failures = 0;
+        self.was_stopped = false;
         self.space = disk::space(&self.paths.system_drive).ok();
 
         let (paths, settings, cancel) =
@@ -197,9 +219,12 @@ impl Session {
             return;
         }
         self.planned = self.totals(group).selected;
+        self.free_before = disk::space(&self.paths.system_drive).map_or(0, |space| space.free);
         let generation = self.begin(Stage::Cleaning);
         self.freed = Tally::default();
+        self.freed_by_group.clear();
         self.failures = 0;
+        self.was_stopped = false;
         let started = Instant::now();
 
         let (paths, cancel) = (self.paths.clone(), self.cancel.clone());
@@ -215,6 +240,7 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
+        self.was_stopped = self.stage == Stage::Cleaning;
         self.cancel.cancel();
     }
 
@@ -223,9 +249,26 @@ impl Session {
         self.select(&[index], selected, cx);
     }
 
+    /// Puts an item out of reach of every cleaning, or back within it.
+    pub fn toggle_kept(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.stage == Stage::Cleaning {
+            return;
+        }
+        let row = &mut self.rows[index];
+        if self.settings.kept.remove(&row.item.key) {
+            row.state = RowState::Waiting;
+        } else {
+            self.settings.kept.insert(row.item.key.clone());
+            row.state = RowState::Kept;
+        }
+        row.selected = self.settings.selects(&row.item);
+        self.save_settings();
+        cx.notify();
+    }
+
     /// Ticks everything reachable in the group, or clears it when all of it is ticked.
     pub fn toggle_group(&mut self, group: Group, cx: &mut Context<Self>) {
-        let selected = self.totals(Some(group)).mark() != Mark::All;
+        let selected = !self.totals(Some(group)).all_reachable_picked();
         let indices: Vec<usize> =
             (0..self.rows.len()).filter(|&index| self.rows[index].item.group == group).collect();
         self.select(&indices, selected, cx);
@@ -263,7 +306,7 @@ impl Session {
         self.settings.opted_in.clear();
         self.settings.opted_out.clear();
         for row in &mut self.rows {
-            row.selected = row.item.recommended;
+            row.selected = row.item.recommended && row.state != RowState::Kept;
         }
         self.save_settings();
         cx.notify();
@@ -285,10 +328,8 @@ impl Session {
 
     fn save_settings(&mut self) {
         if let Err(error) = self.store.save_settings(&self.settings) {
-            self.notice = Some(format!(
-                "{}: {error:#}",
-                self.tr("Settings were not saved", "As configurações não foram salvas")
-            ));
+            let text = self.tr("Settings were not saved", "Os ajustes não foram salvos");
+            self.notice = Some(Notice { text: text.to_owned(), detail: format!("{error:#}") });
         }
     }
 
@@ -355,12 +396,16 @@ impl Session {
             self.listed_at = Instant::now();
         }
         for Measured { item, tally } in batch {
+            if tally.is_some_and(|tally| tally.bytes == 0) {
+                continue;
+            }
             let wanted = self.settings.selects(&item);
+            let kept = self.settings.kept.contains(&item.key);
             self.rows.push(Row {
                 selected: wanted,
                 item,
                 tally,
-                state: RowState::Waiting,
+                state: if kept { RowState::Kept } else { RowState::Waiting },
                 freed: 0,
             });
         }
@@ -389,16 +434,24 @@ impl Session {
                         self.rows[i].freed += bytes;
                     }
                 }
-                Progress::Finished { key, tally, error } => {
+                Progress::Finished { key, tally, error, stopped } => {
                     self.freed.files += tally.files;
                     self.freed.skipped += tally.skipped;
                     self.failures += error.is_some() as usize;
-                    if let Some(&i) = index.get(&key) {
-                        self.rows[i].state = match error {
-                            Some(error) => RowState::Failed(error),
-                            None => RowState::Cleaned(tally),
-                        };
+                    let Some(row) = index.get(&key).map(|&i| &mut self.rows[i]) else { continue };
+                    *self.freed_by_group.entry(row.item.group).or_default() += tally.bytes;
+                    row.freed = 0;
+                    if error.is_none() && !stopped {
+                        row.state = RowState::Cleaned(tally);
+                        continue;
                     }
+                    if let Some(left) = &mut row.tally {
+                        left.bytes = left.bytes.saturating_sub(tally.bytes);
+                        left.files = left.files.saturating_sub(tally.files);
+                    }
+                    // Trying the same again rarely helps, so it is not offered by default.
+                    row.selected &= error.is_none();
+                    row.state = error.map_or(RowState::Stopped, RowState::Failed);
                 }
             }
         }
@@ -407,18 +460,10 @@ impl Session {
     fn finish_cleaning(&mut self) {
         self.stage = Stage::Done;
         self.space = disk::space(&self.paths.system_drive).ok();
-        let mut by_group: Vec<(Group, u64)> = Vec::new();
-        for group in Group::ALL {
-            let bytes = self.rows.iter().filter(|row| row.item.group == group);
-            let bytes = bytes.map(|row| match &row.state {
-                RowState::Cleaned(tally) => tally.bytes,
-                _ => 0,
-            });
-            match bytes.sum() {
-                0 => {}
-                bytes => by_group.push((group, bytes)),
-            }
-        }
+        self.finished_at = Instant::now();
+        let freed_in = |group| Some((group, *self.freed_by_group.get(&group)?));
+        let by_group: Vec<(Group, u64)> =
+            Group::ALL.into_iter().filter_map(freed_in).filter(|(_, bytes)| *bytes > 0).collect();
         // The per-item totals are exact; the running counter may miss the last tick.
         self.freed.bytes = by_group.iter().map(|(_, bytes)| bytes).sum();
         if self.freed.files == 0 {
@@ -432,13 +477,11 @@ impl Session {
             by_group,
         };
         if let Err(error) = self.store.record(run) {
-            self.notice = Some(format!(
-                "{}: {error:#}",
-                self.tr(
-                    "This run was not added to the history",
-                    "Esta limpeza não entrou no histórico"
-                )
-            ));
+            let text = self.tr(
+                "This cleaning was not added to the history",
+                "Esta limpeza não entrou no histórico",
+            );
+            self.notice = Some(Notice { text: text.to_owned(), detail: format!("{error:#}") });
         }
         self.history = self.store.history();
     }

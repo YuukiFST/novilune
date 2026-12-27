@@ -27,6 +27,7 @@ actions!(
         FocusPrevious,
         Rescan,
         Dismiss,
+        CleanSelection,
         OpenClean,
         OpenProjects,
         OpenDisk,
@@ -43,6 +44,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-r", Rescan, None),
         KeyBinding::new("f5", Rescan, None),
         KeyBinding::new("escape", Dismiss, None),
+        KeyBinding::new("ctrl-enter", CleanSelection, None),
         KeyBinding::new("ctrl-1", OpenClean, None),
         KeyBinding::new("ctrl-2", OpenProjects, None),
         KeyBinding::new("ctrl-3", OpenDisk, None),
@@ -339,6 +341,12 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Rescan, _, cx| {
                 this.session.update(cx, |session, cx| session.scan(cx));
             }))
+            .on_action(cx.listener(|this, _: &CleanSelection, window, cx| {
+                let selected = this.session.read(cx).totals(None).selected_items;
+                if this.confirm.is_none() && selected > 0 {
+                    this.request_clean(None, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.confirm.is_some() {
                     this.dismiss_confirm(window, cx);
@@ -362,17 +370,32 @@ impl Render for Shell {
             .child(self.title_bar(window, cx))
             .child(div().flex_1().min_h_0().flex().child(self.sidebar(cx)).child(self.page()))
             .when_some(notice, |this, notice| {
+                let close = self.session.read(cx).tr("Close", "Fechar");
+                let detail = SharedString::from(notice.detail);
                 this.child(
                     div()
-                        .px(px(20.0))
-                        .py(px(8.0))
+                        .id("notice")
+                        .role(Role::Alert)
+                        .tooltip(move |_, cx| ui::tooltip(detail.clone(), Vec::new(), cx))
+                        .pl(px(20.0))
+                        .pr(px(12.0))
+                        .py(px(4.0))
                         .flex()
                         .items_center()
                         .gap(px(8.0))
                         .bg(theme::SURFACE)
-                        .text_color(theme::DANGER)
                         .child(icon(Icon::Warning, px(16.0)).text_color(theme::DANGER))
-                        .child(notice),
+                        .child(div().flex_1().min_w_0().truncate().child(notice.text))
+                        .child(
+                            ui::icon_button("close-notice", Icon::Close, close.into()).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.session.update(cx, |session, cx| {
+                                        session.notice = None;
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                        ),
                 )
             })
             .children(self.confirm.clone())

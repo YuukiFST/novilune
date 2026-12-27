@@ -108,6 +108,7 @@ struct Draft {
     cost: Cost,
     is_recommended: bool,
     needs_admin: bool,
+    needs_restart: bool,
     sweeps: Vec<Sweep>,
     tool: Option<Tool>,
 }
@@ -122,6 +123,7 @@ impl Draft {
             cost: Cost::None,
             is_recommended: group != Group::Deep,
             needs_admin: false,
+            needs_restart: false,
             sweeps: Vec::new(),
             tool: None,
         }
@@ -139,6 +141,11 @@ impl Draft {
 
     fn needs_admin(mut self) -> Self {
         self.needs_admin = true;
+        self
+    }
+
+    fn needs_restart(mut self, is_pending: bool) -> Self {
+        self.needs_restart = is_pending;
         self
     }
 
@@ -187,6 +194,8 @@ impl Draft {
         let key = ItemKey(format!("{}/{}", self.group.slug(), self.slug));
         let blocker = if self.needs_admin && !machine.is_elevated {
             Some(Blocker::NeedsAdmin)
+        } else if self.needs_restart {
+            Some(Blocker::RestartPending)
         } else {
             machine.processes.holding(&key).map(Blocker::Running)
         };

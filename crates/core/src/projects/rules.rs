@@ -83,8 +83,8 @@ impl Ecosystem {
                 "Caches de bytecode, testes e lint. O Python recria sozinho.",
             ),
             Ecosystem::PythonEnvironment => Text::new(
-                "Virtual environment with installed packages. You have to create it again.",
-                "Ambiente virtual com pacotes instalados. Você precisa criá-lo de novo.",
+                "Virtual environments with installed packages. You have to create them again.",
+                "Ambientes virtuais com pacotes instalados. Você precisa criá-los de novo.",
             ),
             Ecosystem::DotNet => Text::new(
                 "Compiled output in bin and obj. The next build takes longer.",
@@ -95,8 +95,8 @@ impl Ecosystem {
                 "Resultado de build do Gradle ou Maven. O próximo build demora mais.",
             ),
             Ecosystem::Unity => Text::new(
-                "Imported assets and logs. Unity imports everything again on the next open.",
-                "Assets importados e logs. A Unity importa tudo de novo ao abrir.",
+                "Imported assets and packages. The next open imports all of it again, which can take long.",
+                "Assets importados e pacotes. A próxima abertura importa tudo de novo e pode demorar.",
             ),
             Ecosystem::Unreal => Text::new(
                 "Intermediate files and derived data. Unreal rebuilds them on the next open.",
@@ -168,7 +168,7 @@ const RULES: &[Rule] = {
         rule(Java, &["build"], File(GRADLE), Rebuild),
         rule(Java, &[".gradle"], File(GRADLE), Rebuild),
         rule(Node, &["node_modules"], File(PACKAGE_JSON), Download),
-        rule(Node, &[".next", "cache"], File(PACKAGE_JSON), Rebuild),
+        rule(Node, &[".next"], File(PACKAGE_JSON), Rebuild),
         rule(Node, &[".nuxt"], File(PACKAGE_JSON), Rebuild),
         rule(Node, &[".svelte-kit"], File(PACKAGE_JSON), Rebuild),
         rule(Node, &[".turbo"], File(PACKAGE_JSON), Rebuild),
@@ -180,10 +180,16 @@ const RULES: &[Rule] = {
         rule(Python, &[".pytest_cache"], OwnName, Rebuild),
         rule(Python, &[".mypy_cache"], OwnName, Rebuild),
         rule(Python, &[".ruff_cache"], OwnName, Rebuild),
-        rule(Python, &[".tox"], File(&["tox.ini", "pyproject.toml", "setup.cfg"]), Rebuild),
+        rule(
+            PythonEnvironment,
+            &[".tox"],
+            File(&["tox.ini", "pyproject.toml", "setup.cfg"]),
+            Download,
+        ),
         rule(PythonEnvironment, &[".venv"], VirtualEnvironment, Download),
         rule(PythonEnvironment, &["venv"], VirtualEnvironment, Download),
-        rule(Unity, &["library"], UnityProject, Rebuild),
+        // Library\PackageCache comes from the network.
+        rule(Unity, &["library"], UnityProject, Download),
         rule(Unity, &["temp"], UnityProject, Rebuild),
         rule(Unity, &["logs"], UnityProject, Rebuild),
         rule(Unity, &["obj"], UnityProject, Rebuild),

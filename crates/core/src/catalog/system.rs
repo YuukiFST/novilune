@@ -2,6 +2,10 @@ use std::time::Duration;
 
 use super::{Draft, Machine, below};
 use crate::model::{Cost, Group, Item, NamePattern, Text};
+use crate::win::{self, Hive};
+
+/// A fresh report may still be on its way to whoever fixes the crash.
+const REPORT_AGE: Duration = Duration::from_secs(7 * 86_400);
 
 pub(super) fn items(machine: &Machine) -> Vec<Item> {
     let paths = machine.paths;
@@ -15,6 +19,7 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
             "D3DSCache",
             "NVIDIA\\DXCache",
             "NVIDIA\\GLCache",
+            "NVIDIA\\OptixCache",
             "AMD\\DxCache",
             "AMD\\DxcCache",
             "AMD\\GLCache",
@@ -33,7 +38,11 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
             "Intel\\ShaderCache",
         ],
     ))
-    .chain([program_data.join("NVIDIA Corporation\\NV_Cache")]);
+    .chain([
+        paths.roaming.join("NVIDIA\\ComputeCache"),
+        program_data.join("NVIDIA Corporation\\NV_Cache"),
+        program_data.join("Intel\\ShaderCache"),
+    ]);
 
     machine.collect([
         new(
@@ -78,7 +87,7 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
                 "Despejos e relatórios de apps que travaram.",
             ),
         )
-        .contents(below(local, &["Microsoft\\Windows\\WER", "CrashDumps"])),
+        .contents_older_than(REPORT_AGE, below(local, &["Microsoft\\Windows\\WER", "CrashDumps"])),
         new(
             "windows-crash-reports",
             Text::new(
@@ -91,8 +100,8 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
             ),
         )
         .needs_admin()
-        .contents(below(windows, &["LiveKernelReports", "Minidump"]))
-        .contents([program_data.join("Microsoft\\Windows\\WER")])
+        .contents_older_than(REPORT_AGE, below(windows, &["LiveKernelReports", "Minidump"]))
+        .contents_older_than(REPORT_AGE, [program_data.join("Microsoft\\Windows\\WER")])
         .trees([windows.join("MEMORY.DMP")]),
         new(
             "logs",
@@ -113,9 +122,11 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
                 "Logs\\NetSetup",
                 "Logs\\waasmedic",
                 "Logs\\SIH",
+                "Logs\\WinREAgent",
                 "Panther",
             ],
-        )),
+        ))
+        .contents_older_than(REPORT_AGE, [program_data.join("USOShared\\Logs")]),
         new(
             "shader-caches",
             Text::new("Shader caches", "Caches de shaders"),
@@ -171,6 +182,7 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
         )
         .cost(Cost::Download)
         .needs_admin()
+        .needs_restart(restart_is_pending(machine))
         .contents([windows.join("SoftwareDistribution\\Download")]),
         new(
             "delivery-optimization",
@@ -221,4 +233,14 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
         .needs_admin()
         .contents([windows.join("Prefetch")]),
     ])
+}
+
+/// An update that waits for a restart installs from the downloaded files.
+fn restart_is_pending(machine: &Machine) -> bool {
+    const AUTO_UPDATE: &str =
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update";
+    !machine.paths.sandboxed
+        && win::registry_subkeys(Hive::LocalMachine, AUTO_UPDATE)
+            .iter()
+            .any(|key| key == "RebootRequired")
 }

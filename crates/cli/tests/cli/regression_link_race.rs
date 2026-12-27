@@ -161,7 +161,7 @@ fn turn_into_junction(folder: &Path, target: &Path) {
 #[test]
 fn a_folder_swapped_for_a_junction_does_not_lead_outside() {
     let sandbox = Sandbox::new();
-    let package = format!("{LOCAL}/npm-cache/package");
+    let package = format!("{LOCAL}/npm-cache/_cacache/package");
     let bait_path = sandbox.file(&format!("{package}/1-bait"), 1);
     let file = sandbox.file(&format!("{package}/2-file"), 1);
     let outside = sandbox.file("D/outside/2-file", 1);

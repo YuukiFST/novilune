@@ -15,7 +15,7 @@ use crate::theme;
 
 /// Height the clean page needs besides the moon, title bar included.
 const AROUND_MOON: f32 = 366.0;
-const LARGEST_RADIUS: f32 = 182.0;
+const LARGEST_RADIUS: f32 = 218.0;
 const SMALLEST_RADIUS: f32 = 100.0;
 /// Resizing the window redraws the surface once per step, not once per pixel.
 const RADIUS_STEP: f32 = 12.0;
@@ -148,7 +148,7 @@ impl SkyView {
         let radius = (LARGEST_RADIUS - steps * RADIUS_STEP).max(SMALLEST_RADIUS);
         // In a tall window the moon moves down, towards the middle of its column.
         let spare = (room - radius).max(0.0) * 2.0;
-        let top = TOP + (spare * 0.36 / RADIUS_STEP).floor() * RADIUS_STEP;
+        let top = TOP + (spare * 0.46 / RADIUS_STEP).floor() * RADIUS_STEP;
         let pixels = |value: f32| (value * window.scale_factor()).round() as usize;
         Frame {
             width: pixels(radius * REACH) * 2,

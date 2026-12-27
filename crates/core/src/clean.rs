@@ -6,7 +6,7 @@ use rayon::prelude::*;
 
 use crate::catalog::WINRE_AGENT_KEY;
 use crate::guard::Guard;
-use crate::model::{Action, Blocker, Cancel, Group, Item, ItemKey, Tally, Tool};
+use crate::model::{Action, Blocker, Cancel, Group, Item, ItemKey, Tally, Text, Tool};
 use crate::paths::{SystemPaths, verbatim};
 use crate::plan::{PlannedSweep, without_overlap};
 use crate::processes::Processes;
@@ -24,7 +24,9 @@ pub enum Progress {
     Finished {
         key: ItemKey,
         tally: Tally,
-        error: Option<String>,
+        error: Option<Text>,
+        /// Cancelled on the way: some of it may still be there.
+        stopped: bool,
     },
 }
 
@@ -45,6 +47,7 @@ pub fn clean(
                 key: item.key,
                 tally: Tally::default(),
                 error: Some(error),
+                stopped: false,
             }),
             None => accepted.push(item),
         }
@@ -81,15 +84,29 @@ pub fn clean(
     }
 }
 
-fn refusal(item: &Item, processes: &Processes) -> Option<String> {
+fn refusal(item: &Item, processes: &Processes) -> Option<Text> {
     if item.blocker == Some(Blocker::NeedsAdmin) {
-        return Some("Needs administrator rights. Run Novilune as administrator".to_owned());
+        return Some(Text::new(
+            "Needs administrator rights. Run Novilune as administrator",
+            "Precisa de administrador. Execute o Novilune como administrador",
+        ));
+    }
+    if item.blocker == Some(Blocker::RestartPending) {
+        return Some(Text::new(
+            "Windows still needs these files. Restart it and scan again",
+            "O Windows ainda precisa destes arquivos. Reinicie e procure de novo",
+        ));
     }
     let running = match &item.blocker {
         Some(Blocker::Running(name)) => Some(name.clone()),
         _ => processes.holding(&item.key),
     };
-    running.map(|name| format!("{name} is running. Close it and scan again"))
+    running.map(|name| {
+        Text::new(
+            format!("{name} is running. Close it and scan again"),
+            format!("{name} está aberto. Feche e procure de novo"),
+        )
+    })
 }
 
 fn clean_sweeps(
@@ -108,19 +125,26 @@ fn clean_sweeps(
         let path = planned.sweep.path();
         if item.group == Group::Projects && verbatim(path).exists() && !projects::is_artifact(path)
         {
-            error = Some(format!(
-                "\"{}\" no longer sits beside its project file. Scan again",
-                path.display()
+            let path = path.display();
+            error = Some(Text::new(
+                format!("\"{path}\" no longer sits beside its project file. Scan again"),
+                format!("\"{path}\" não está mais ao lado do arquivo do projeto. Procure de novo"),
             ));
             continue;
         }
         match sweep::run(guard, planned, cancel, Mode::Remove(&on_removed)) {
             Ok(removed) => tally += removed,
-            Err(refused) => error = Some(format!("{refused:#}. It was left alone")),
+            Err(refused) => {
+                error = Some(Text::new(
+                    format!("{refused:#}. It was left alone"),
+                    format!("Ficou como estava. {refused:#}"),
+                ));
+            }
         }
     }
     meter.flush();
-    on_progress(Progress::Finished { key: item.key.clone(), tally, error });
+    let stopped = cancel.is_cancelled();
+    on_progress(Progress::Finished { key: item.key.clone(), tally, error, stopped });
 }
 
 fn run_tool(
@@ -133,12 +157,12 @@ fn run_tool(
     on_progress(Progress::Started(key.clone()));
     let (tally, error) = match tools::run(paths, tool) {
         Ok(tally) => (tally, None),
-        Err(error) => (Tally::default(), Some(format!("{error:#}"))),
+        Err(error) => (Tally::default(), Some(Text::same(format!("{error:#}")))),
     };
     if tally.bytes > 0 {
         on_progress(Progress::Freed { key: key.clone(), bytes: tally.bytes });
     }
-    on_progress(Progress::Finished { key, tally, error });
+    on_progress(Progress::Finished { key, tally, error, stopped: false });
 }
 
 /// Turns one call per file into a few events per second.

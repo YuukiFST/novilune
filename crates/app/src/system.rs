@@ -5,7 +5,7 @@ use std::path::Path;
 use gpui::{App, Entity};
 use novilune_core::{disk, elevation};
 
-use crate::session::Session;
+use crate::session::{Notice, Session};
 
 pub fn show_in_explorer(session: &Entity<Session>, path: &Path, cx: &mut App) {
     if let Err(error) = disk::reveal(path) {
@@ -37,7 +37,8 @@ pub fn drive_label(drive: &Path) -> String {
 
 fn notify(session: &Entity<Session>, en: &str, pt: &str, error: &anyhow::Error, cx: &mut App) {
     session.update(cx, |session, cx| {
-        session.notice = Some(format!("{}: {error:#}", session.tr(en, pt)));
+        let text = session.tr(en, pt).to_owned();
+        session.notice = Some(Notice { text, detail: format!("{error:#}") });
         cx.notify();
     });
 }

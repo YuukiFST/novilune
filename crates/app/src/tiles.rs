@@ -1,7 +1,7 @@
 //! The panes of the disk map: their light, their grain, and the flight between
 //! a folder and its parent.
 
-use gpui::{div, linear_color_stop, linear_gradient, prelude::*, px};
+use gpui::{div, linear_color_stop, linear_gradient, prelude::*, px, relative};
 use novilune_core::disk::Node;
 
 use crate::theme;
@@ -84,17 +84,34 @@ pub fn contents(folder: &Node, width: f32, height: f32) -> gpui::Div {
         weights.push(folder.bytes.saturating_sub(named) as f32);
     }
     let (width, height) = (width - INSET * 2.0, height - LABEL_HEIGHT - INSET);
-    let panes = squarify(&weights, width, height).into_iter().take(children.len());
-    div().absolute().left(px(INSET)).top(px(LABEL_HEIGHT)).w(px(width)).h(px(height)).children(
-        panes.filter(|pane| pane.width.min(pane.height) > SMALLEST_PANE).map(|pane| {
-            div()
-                .absolute()
-                .left(px(pane.x))
-                .top(px(pane.y))
-                .w(px(pane.width - TILE_GAP))
-                .h(px(pane.height - TILE_GAP))
-                .rounded(px(3.0))
-                .bg(moonlit(0.075))
-        }),
-    )
+    let panes = squarify(&weights, width, height).into_iter().zip(children);
+    div()
+        .absolute()
+        .left(px(INSET))
+        .right(px(INSET))
+        .top(px(LABEL_HEIGHT))
+        .bottom(px(INSET))
+        .children(panes.filter(|(pane, _)| pane.width.min(pane.height) > SMALLEST_PANE).map(
+            |(pane, child)| {
+                // Shares, not pixels, so the panes keep their place in flight.
+                div()
+                    .absolute()
+                    .left(relative(pane.x / width))
+                    .top(relative(pane.y / height))
+                    .w(relative((pane.width - TILE_GAP) / width))
+                    .h(relative((pane.height - TILE_GAP) / height))
+                    .rounded(px(3.0))
+                    .overflow_hidden()
+                    .bg(moonlit(0.075))
+                    .when(pane.width > 84.0 && pane.height > 30.0, |this| {
+                        this.px(px(6.0)).py(px(4.0)).child(
+                            div()
+                                .truncate()
+                                .text_size(theme::TEXT_SMALL)
+                                .text_color(theme::TEXT_SECONDARY)
+                                .child(child.name.clone()),
+                        )
+                    })
+            },
+        ))
 }

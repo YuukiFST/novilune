@@ -2,8 +2,11 @@
 
 use gpui::{
     AnimationExt, AnyElement, Context, Div, Rgba, SharedString, SpringAnimation, Stateful,
-    Transformation, accesskit::Role, div, linear_color_stop, linear_gradient, percentage,
-    prelude::*, px, relative,
+    Transformation,
+    accesskit::{Role, Toggled},
+    div, linear_color_stop, linear_gradient, percentage,
+    prelude::*,
+    px, relative,
 };
 use novilune_core::format;
 use novilune_core::model::{Action, Blocker, Cost, Group, Item, Language};
@@ -72,6 +75,7 @@ pub fn group_line(
         .font_weight(gpui::FontWeight::MEDIUM)
         .child(group_name(group, session));
     let counted = match session.language() {
+        _ if totals.items == 0 => session.tr("clean", "limpo").to_string(),
         Language::English => format!("{} of {}", totals.selected_items, totals.items),
         Language::Portuguese => format!("{} de {}", totals.selected_items, totals.items),
     };
@@ -80,7 +84,11 @@ pub fn group_line(
         .aria_expanded(!collapsed)
         .aria_label(group_name(group, session))
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_collapsed(group, cx)))
-        .child(group_checkbox(group, totals.mark(), totals.selectable_items > 0, cx))
+        .child(match totals.items {
+            0 => done_mark().into_any_element(),
+            _ => group_checkbox(group, totals.mark(), totals.selectable_items > 0, cx)
+                .into_any_element(),
+        })
         .child(div().flex().flex_1().min_w_0().items_center().gap(px(6.0)).child(name).child(caret))
         .child(
             ui::lane(px(102.0))
@@ -89,7 +97,10 @@ pub fn group_line(
                 .text_color(theme::TEXT_MUTED)
                 .child(counted),
         )
-        .child(ui::size_cell(totals.found, session.language(), theme::TEXT));
+        .child(match totals.items {
+            0 => ui::lane(px(76.0)),
+            _ => ui::size_cell(totals.found, session.language(), theme::TEXT),
+        });
     figures::arrive(line, place.arrival, session.listed_at.elapsed())
 }
 
@@ -120,15 +131,19 @@ pub fn item_line(
     let row = &session.rows[index];
     let language = session.language();
     let name: SharedString = row.item.name.get(language).to_string().into();
-    let about: SharedString = blocker_text(row, session)
-        .unwrap_or_else(|| row.item.about.get(language).to_string())
-        .into();
+    let about: SharedString = match &row.state {
+        RowState::Failed(error) => error.get(language).to_owned(),
+        _ => blocker_text(row, session).unwrap_or_else(|| row.item.about.get(language).to_owned()),
+    }
+    .into();
     let hint = match &row.state {
-        RowState::Failed(error) => SharedString::from(error.clone()),
+        RowState::Failed(error) => SharedString::from(error.get(language).to_owned()),
         _ => row.item.about.get(language).to_string().into(),
     };
     let places = places(&row.item);
-    let mark = if row.picked() { Mark::All } else { Mark::Empty };
+    let locked = row.item.blocker == Some(Blocker::NeedsAdmin);
+    let kept = row.state == RowState::Kept;
+    let done = kept || matches!(row.state, RowState::Cleaned(_));
     let (status, status_ink) = status(row, session);
     let hover_group = SharedString::from(format!("line-{index}"));
 
@@ -137,90 +152,179 @@ pub fn item_line(
         .flex_1()
         .min_w_0()
         .tooltip(move |_, cx| ui::tooltip(hint.clone(), places.clone(), cx))
-        .child(div().truncate().child(name.clone()))
+        .child(
+            div()
+                .truncate()
+                .when(done, |this| this.text_color(theme::TEXT_SECONDARY))
+                .child(name.clone()),
+        )
         .child(
             div()
                 .truncate()
                 .text_size(theme::TEXT_SMALL)
                 .line_height(px(16.0))
-                .text_color(theme::TEXT_MUTED)
+                .text_color(if done { theme::TEXT_MUTED } else { theme::TEXT_ON_LIGHT })
                 .child(about),
         );
     let line = frame(("item", index), place.focused)
         .group(hover_group.clone())
         .role(Role::CheckBox)
-        .aria_label(name)
-        .aria_selected(row.picked())
-        .when(matches!(row.state, RowState::Cleaned(_)), |this| this.opacity(0.55))
+        .aria_label(spoken(row, &name, session))
+        .aria_toggled(toggled(row))
         .when(session.stage != Stage::Cleaning, |this| {
-            this.on_click(cx.listener(move |this, _, _, cx| {
-                this.session.update(cx, |session, cx| session.toggle(index, cx));
+            this.on_click(cx.listener(move |this, _, _, cx| match () {
+                () if kept => {
+                    this.session.update(cx, |session, cx| session.toggle_kept(index, cx));
+                }
+                () if locked => system::reopen_as_admin(&this.session, cx),
+                () => this.session.update(cx, |session, cx| session.toggle(index, cx)),
             }))
         })
         .child(light(row, session))
-        .child(ui::checkbox(mark, row.selectable()))
+        .child(row_mark(row))
         .child(words)
-        .children(open_folder_button(&row.item, hover_group, session, cx))
-        .child(ui::lane(px(102.0)).text_right().text_color(status_ink).child(status))
+        .child(row_actions(index, row, hover_group, session, cx))
+        .when(!status.is_empty(), |this| {
+            this.child(ui::lane(px(102.0)).text_right().text_color(status_ink).child(status))
+        })
         .child(match row.tally {
-            Some(tally) => ui::size_cell(tally.bytes, language, theme::TEXT),
+            Some(tally) => {
+                let ink = if done { theme::TEXT_MUTED } else { theme::TEXT };
+                ui::size_cell(tally.bytes, language, ink)
+            }
             None => ui::lane(px(76.0)).text_right().text_color(theme::TEXT_MUTED).child("—"),
         });
     figures::arrive(line, place.arrival, session.listed_at.elapsed())
 }
 
-/// Moonlight lying on the row, as wide as the item is large within its group.
-/// It drains while the item is cleaned.
-pub fn light(row: &Row, session: &Session) -> impl IntoElement {
-    let width = share(row.bytes(), session.largest_in(row.item.group));
-    let left = match row.state {
-        RowState::Cleaned(_) => 0.0,
-        RowState::Cleaning => 1.0 - share(row.freed, row.bytes()).min(1.0),
-        RowState::Waiting | RowState::Failed(_) => 1.0,
+/// The box of a row, or why there is none: a shield when it needs the
+/// administrator, a tick once it is clean.
+pub fn row_mark(row: &Row) -> AnyElement {
+    if matches!(row.state, RowState::Cleaned(_)) {
+        return done_mark().into_any_element();
+    }
+    let reason = match (&row.state, &row.item.blocker) {
+        (RowState::Kept, _) => Some(Icon::Prohibit),
+        (_, Some(_)) => Some(Icon::Shield),
+        _ => None,
     };
-    let strength = match (&row.state, row.picked()) {
-        (RowState::Cleaning, _) => 0.20,
-        (_, true) => 0.085,
-        _ => 0.028,
+    if let Some(reason) = reason {
+        let glyph = icon(reason, px(14.0)).text_color(theme::TEXT_MUTED);
+        return ui::lane(px(16.0)).flex().justify_center().child(glyph).into_any_element();
+    }
+    let mark = if row.picked() { Mark::All } else { Mark::Empty };
+    ui::checkbox(mark, row.selectable()).into_any_element()
+}
+
+fn done_mark() -> Div {
+    let glyph = icon(Icon::Check, px(12.0)).text_color(theme::TEXT_SECONDARY);
+    ui::lane(px(16.0)).flex().justify_center().child(glyph)
+}
+
+pub fn toggled(row: &Row) -> Toggled {
+    if row.picked() { Toggled::True } else { Toggled::False }
+}
+
+/// What a screen reader says for the row: name, size, and what is special.
+fn spoken(row: &Row, name: &str, session: &Session) -> String {
+    let size = format::size(row.bytes(), session.language());
+    let note = blocker_text(row, session).unwrap_or_else(|| status(row, session).0);
+    match note.is_empty() {
+        true => format!("{name}, {size}"),
+        false => format!("{name}, {size}, {note}"),
+    }
+}
+
+/// Moonlight lying on the row. It fades towards its end, so it never cuts a
+/// word; the thread under it measures the item within its group. Both drain
+/// while the item is cleaned.
+pub fn light(row: &Row, session: &Session) -> impl IntoElement {
+    let (beam, thread) = match (&row.state, row.picked()) {
+        (RowState::Cleaning, _) => (0.085, 0.9),
+        (_, true) => (0.075, 0.42),
+        _ => (0.022, 0.13),
     };
     let beam = linear_gradient(
         90.0,
-        linear_color_stop(theme::veil(strength * 0.12), 0.0),
-        linear_color_stop(theme::veil(strength), 1.0),
+        linear_color_stop(theme::veil(beam), 0.0),
+        linear_color_stop(theme::veil(0.0), 1.0),
     );
+    let ink = gpui::Hsla::from(theme::MOONLIGHT);
+    let thread = linear_gradient(
+        90.0,
+        linear_color_stop(ink.opacity(0.0), 0.0),
+        linear_color_stop(ink.opacity(thread), 1.0),
+    );
+    let width = share(row.left(), session.largest_in(row.item.group));
     div()
         .absolute()
         .left_0()
         .top(px(2.0))
-        .bottom(px(2.0))
+        .bottom(px(1.0))
         .rounded(theme::RADIUS_CONTROL)
         .bg(beam)
+        .child(div().absolute().left(px(8.0)).right_0().bottom_0().h(px(1.5)).bg(thread))
         .with_spring(
             "light",
-            SpringAnimation::new(theme::FLOW).to(width * left).from(0.0),
+            SpringAnimation::new(theme::FLOW).to(width).from(0.0),
             |this, width| this.w(relative(width.clamp(0.0, 1.0))),
         )
 }
 
-fn open_folder_button(
-    item: &Item,
+/// What can be done with a row besides ticking it; shown under the pointer.
+fn row_actions(
+    index: usize,
+    row: &Row,
     hover_group: SharedString,
     session: &Session,
     cx: &Context<CleanView>,
-) -> Option<impl IntoElement> {
-    let Action::Sweep(sweeps) = &item.action else { return None };
-    let path = sweeps.first()?.path().to_path_buf();
-    let label: SharedString = session.tr("Show in Explorer", "Mostrar no Explorer").into();
-    let button = ui::icon_button("reveal", Icon::FolderOpen, label).tab_stop(false).on_click(
-        cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            system::show_in_explorer(&this.session, &path, cx);
-        }),
-    );
+) -> impl IntoElement {
+    let path = match &row.item.action {
+        Action::Sweep(sweeps) => sweeps.first().map(|sweep| sweep.path().to_path_buf()),
+        Action::Run(_) => None,
+    };
+    let show = session.tr("Show in Explorer", "Mostrar no Explorer");
+    let keep = match row.state {
+        RowState::Kept => session.tr("Allow cleaning", "Permitir limpeza"),
+        _ => session.tr("Never clean this", "Nunca limpar isto"),
+    };
+    let still = matches!(session.stage, Stage::Ready | Stage::Done)
+        && !matches!(row.state, RowState::Cleaned(_));
     // Lies over the end of the words, so it takes no width from them.
-    let button = button.absolute().right_0().top(px(-15.0)).bg(theme::SURFACE_RAISED);
-    let shown = div().relative().invisible().group_hover(hover_group, |style| style.visible());
-    Some(shown.child(button))
+    let buttons = div()
+        .absolute()
+        .right(px(-8.0))
+        .top(px(-15.0))
+        .flex()
+        .rounded(theme::RADIUS_CONTROL)
+        .bg(theme::SURFACE_RAISED)
+        .when(still, |this| {
+            this.child(
+                ui::icon_button("keep", Icon::Prohibit, keep.into()).tab_stop(false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.session.update(cx, |session, cx| session.toggle_kept(index, cx));
+                    }),
+                ),
+            )
+        })
+        .when_some(path, |this, path| {
+            this.child(
+                ui::icon_button("reveal", Icon::FolderOpen, show.into()).tab_stop(false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        system::show_in_explorer(&this.session, &path, cx);
+                    }),
+                ),
+            )
+        });
+    // The empty box would add a second gap beside it.
+    div()
+        .relative()
+        .ml(px(-12.0))
+        .invisible()
+        .group_hover(hover_group, |style| style.visible())
+        .child(buttons)
 }
 
 fn places(item: &Item) -> Vec<SharedString> {
@@ -242,6 +346,11 @@ fn blocker_text(row: &Row, session: &Session) -> Option<String> {
         Blocker::NeedsAdmin => {
             return Some(session.tr("Needs administrator", "Precisa de administrador").to_string());
         }
+        Blocker::RestartPending => {
+            let text =
+                session.tr("Restart Windows to clean this", "Reinicie o Windows para limpar isto");
+            return Some(text.to_owned());
+        }
         Blocker::Running(process) => process,
     };
     Some(match session.language() {
@@ -254,12 +363,14 @@ fn status(row: &Row, session: &Session) -> (String, Rgba) {
     let (text, ink) = match &row.state {
         RowState::Cleaning => (session.tr("cleaning…", "limpando…"), theme::TEXT),
         RowState::Failed(_) => (session.tr("failed", "falhou"), theme::DANGER),
+        RowState::Stopped => (session.tr("stopped", "parou"), theme::TEXT_SECONDARY),
         RowState::Cleaned(tally) if tally.skipped > 0 => {
             let kept = format::count(tally.skipped, session.language());
             let in_use = session.tr("in use", "em uso");
             return (format!("{kept} {in_use}"), theme::TEXT_SECONDARY);
         }
         RowState::Cleaned(_) => (session.tr("clean", "limpo"), theme::TEXT_SECONDARY),
+        RowState::Kept => (session.tr("never cleaned", "nunca limpar"), theme::TEXT_MUTED),
         RowState::Waiting => cost_label(row.item.cost, session),
     };
     (text.to_string(), ink)
@@ -268,7 +379,7 @@ fn status(row: &Row, session: &Session) -> (String, Rgba) {
 pub fn cost_label(cost: Cost, session: &Session) -> (&'static str, Rgba) {
     match cost {
         Cost::None => ("", theme::TEXT_MUTED),
-        Cost::Rebuild => (session.tr("rebuilds itself", "recria sozinho"), theme::TEXT_MUTED),
+        Cost::Rebuild => (session.tr("rebuilds itself", "se refaz sozinho"), theme::TEXT_MUTED),
         Cost::Download => (session.tr("downloads again", "baixa de novo"), theme::TEXT_MUTED),
         Cost::Permanent => (session.tr("permanent", "permanente"), theme::COPPER),
     }

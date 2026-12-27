@@ -48,6 +48,12 @@ pub struct DiskView {
     zoom: Option<Zoom>,
 }
 
+/// The child that holds nearly everything in `folder` and can be opened.
+fn only_child(folder: &Node) -> Option<usize> {
+    let first = folder.children.first()?;
+    (share(first.bytes, folder.bytes) > 0.98 && !first.children.is_empty()).then_some(0)
+}
+
 impl DiskView {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
@@ -71,7 +77,23 @@ impl DiskView {
 
     fn enter(&mut self, position: usize, door: Tile, cx: &mut Context<Self>) {
         self.trail.push(position);
+        // A folder that holds little besides one other opens straight into it.
+        while let Some(only) = self.current().and_then(|(node, _)| only_child(node)) {
+            self.trail.push(only);
+        }
         self.fly(Flight::Into(door), cx);
+    }
+
+    /// Goes into a folder; what has nothing to go into is shown in Explorer.
+    fn open_tile(&mut self, position: usize, folder: bool, door: Tile, cx: &mut Context<Self>) {
+        if folder {
+            return self.enter(position, door, cx);
+        }
+        let name = self.current().and_then(|(node, _)| node.children.get(position));
+        let path = name.map(|child| child.name.clone());
+        if let Some(path) = self.current_path().zip(path).map(|(folder, name)| folder.join(name)) {
+            system::show_in_explorer(&self.session, &path, cx);
+        }
     }
 
     /// Back to a folder on the trail.
@@ -289,7 +311,13 @@ impl DiskView {
             let bytes = child.map_or(rest, |child| child.bytes);
             let folder = child.is_some_and(|child| !child.children.is_empty());
             let size = format::size(bytes, language);
-            let hint = SharedString::from(format!("{name}, {size}"));
+            let hint = SharedString::from(match child.is_some() && !folder {
+                true => format!(
+                    "{name}, {size}. {}",
+                    session.tr("Click to show in Explorer", "Clique para mostrar no Explorer")
+                ),
+                false => format!("{name}, {size}"),
+            });
             // Larger tiles catch more light.
             let light = 0.055 + 0.125 * (bytes as f32 / largest).sqrt();
             let inside = child
@@ -310,7 +338,7 @@ impl DiskView {
                 .border_color(theme::veil(0.05))
                 .aria_label(hint.clone())
                 .tooltip(move |_, cx| ui::tooltip(hint.clone(), Vec::new(), cx))
-                .when(folder, |this| {
+                .when(child.is_some(), |this| {
                     this.role(Role::Button)
                         .tab_index(0)
                         .cursor_pointer()
@@ -319,7 +347,7 @@ impl DiskView {
                         })
                         .focus_visible(|style| style.border_2().border_color(theme::MOONLIGHT))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.enter(position, origin, cx);
+                            this.open_tile(position, folder, origin, cx);
                         }))
                 })
                 .children(inside)
@@ -390,11 +418,19 @@ impl DiskView {
             .items_center()
             .justify_center()
             .gap(px(14.0))
-            .child(figures::display_size(
-                read,
-                session.language(),
-                session.tr(" measured", " medidos"),
-            ))
+            .child(match read {
+                0 => div()
+                    .text_size(theme::TEXT_TITLE)
+                    .text_color(theme::TEXT_SECONDARY)
+                    .child(session.tr("Measuring the drive…", "Medindo o disco…"))
+                    .into_any_element(),
+                _ => figures::display_size(
+                    read,
+                    session.language(),
+                    session.tr(" measured", " medidos"),
+                )
+                .into_any_element(),
+            })
             .child(
                 div()
                     .w(px(280.0))

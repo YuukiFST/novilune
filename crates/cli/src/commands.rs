@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use novilune_core::clean::{Progress, clean};
 use novilune_core::model::{
-    Blocker, Cancel, Cost, Group, Item, ItemKey, Language, Measured, Tally,
+    Blocker, Cancel, Cost, Group, Item, ItemKey, Language, Measured, Tally, Text,
 };
 use novilune_core::paths::SystemPaths;
 use novilune_core::store::{Run, Settings, Store};
@@ -86,7 +86,8 @@ impl Session {
             || (filter.everything
                 && item.group != Group::Deep
                 && item.cost != Cost::Permanent
-                && !self.settings.opted_out.contains(&item.key));
+                && !self.settings.opted_out.contains(&item.key)
+                && !self.settings.kept.contains(&item.key));
         is_in_group && is_offered
     }
 
@@ -109,10 +110,10 @@ impl Session {
     }
 
     fn remove(&self, chosen: Vec<Measured>) -> Vec<Removal> {
-        let finished: Mutex<Vec<(ItemKey, Tally, Option<String>)>> = Mutex::new(Vec::new());
+        let finished: Mutex<Vec<(ItemKey, Tally, Option<Text>)>> = Mutex::new(Vec::new());
         let items = chosen.iter().map(|measured| measured.item.clone()).collect();
         clean(&self.paths, items, &self.cancel, &|progress| {
-            if let Progress::Finished { key, tally, error } = progress
+            if let Progress::Finished { key, tally, error, .. } = progress
                 && let Ok(mut finished) = finished.lock()
             {
                 finished.push((key, tally, error));
@@ -124,7 +125,11 @@ impl Session {
             .filter_map(|measured| {
                 let (_, tally, error) =
                     finished.iter().find(|(key, ..)| *key == measured.item.key)?;
-                Some(Removal { item: measured.item, tally: *tally, error: error.clone() })
+                Some(Removal {
+                    item: measured.item,
+                    tally: *tally,
+                    error: error.as_ref().map(|error| error.get(self.report.language).to_owned()),
+                })
             })
             .collect()
     }
@@ -202,6 +207,8 @@ pub fn blocker_text(blocker: &Blocker, language: Language) -> String {
     match (blocker, language) {
         (Blocker::NeedsAdmin, Language::English) => "needs administrator".to_owned(),
         (Blocker::NeedsAdmin, Language::Portuguese) => "exige administrador".to_owned(),
+        (Blocker::RestartPending, Language::English) => "restart Windows first".to_owned(),
+        (Blocker::RestartPending, Language::Portuguese) => "reinicie o Windows antes".to_owned(),
         (Blocker::Running(name), Language::English) => format!("{name} is running"),
         (Blocker::Running(name), Language::Portuguese) => format!("{name} está em execução"),
     }

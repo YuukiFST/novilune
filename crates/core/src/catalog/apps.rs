@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::chromium::{self, CACHES};
 use super::{Draft, Machine, below, file_name};
@@ -24,7 +25,11 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
         .cost(Cost::Rebuild)
         .trees(caches)
     });
-    machine.collect(drafts.chain([updaters(machine)]))
+    machine.collect(drafts.chain([
+        updaters(machine),
+        browser_installers(machine),
+        unity_downloads(machine),
+    ]))
 }
 
 fn other_apps(machine: &Machine) -> Vec<(&'static str, Vec<PathBuf>)> {
@@ -37,6 +42,14 @@ fn other_apps(machine: &Machine) -> Vec<(&'static str, Vec<PathBuf>)> {
                 local.join("Battle.net\\Cache"),
                 machine.paths.program_data.join("Blizzard Entertainment\\Battle.net\\Cache"),
             ],
+        ),
+        ("Telegram", telegram_caches(machine)),
+        (
+            "Epic Games Overlay",
+            walk::subfolders(&local.join("Epic Games\\EOSOverlay\\BrowserCache"))
+                .iter()
+                .flat_map(|folder| below(folder, CACHES))
+                .collect(),
         ),
         (
             "Epic Games",
@@ -61,6 +74,15 @@ fn other_apps(machine: &Machine) -> Vec<(&'static str, Vec<PathBuf>)> {
         apps.push((name, caches));
     }
     apps
+}
+
+/// The rest of `tdata` is the login.
+fn telegram_caches(machine: &Machine) -> Vec<PathBuf> {
+    walk::subfolders(&machine.paths.roaming.join("Telegram Desktop\\tdata"))
+        .iter()
+        .filter(|folder| file_name(folder).starts_with("user_data"))
+        .flat_map(|account| below(account, &["cache", "media_cache"]))
+        .collect()
 }
 
 fn steam_caches(machine: &Machine) -> Vec<PathBuf> {
@@ -92,17 +114,22 @@ fn steam_caches(machine: &Machine) -> Vec<PathBuf> {
     caches
 }
 
+const WEEK: Duration = Duration::from_secs(7 * 86_400);
+const MONTH: Duration = Duration::from_secs(30 * 86_400);
+
 /// Any program may call its folder `something-updater`, so only the names
 /// electron-updater uses go.
-const ELECTRON_UPDATER_FILES: &[&str] =
-    &["installer.exe", "pending", "current.blockmap", "package.7z"];
+const ELECTRON_UPDATER_FILES: &[&str] = &["installer.exe", "current.blockmap", "package.7z"];
 
 /// Electron updaters keep the last installer after using it.
 fn updaters(machine: &Machine) -> Draft {
-    let leftovers = walk::subfolders(&machine.paths.local)
+    let folders: Vec<PathBuf> = walk::subfolders(&machine.paths.local)
         .into_iter()
         .filter(|folder| file_name(folder).to_lowercase().ends_with("-updater"))
-        .flat_map(|folder| below(&folder, ELECTRON_UPDATER_FILES));
+        .collect();
+    let leftovers = folders.iter().flat_map(|folder| below(folder, ELECTRON_UPDATER_FILES));
+    // `pending` may hold an update that installs when the app opens again.
+    let pending = folders.iter().map(|folder| folder.join("pending"));
     Draft::new(
         Group::Apps,
         "installers",
@@ -112,7 +139,70 @@ fn updaters(machine: &Machine) -> Draft {
             "Baixados por apps para se atualizar e nunca apagados.",
         ),
     )
+    .cost(Cost::Download)
     .trees(leftovers)
+    .contents_older_than(WEEK, pending)
+}
+
+/// Chromium keeps the archive it was installed from in each version folder;
+/// newer releases delete it themselves.
+fn browser_installers(machine: &Machine) -> Draft {
+    let archives = walk::subfolders(&machine.paths.local)
+        .into_iter()
+        .flat_map(|vendor| {
+            let mut products = walk::subfolders(&vendor);
+            products.push(vendor);
+            products
+        })
+        .flat_map(|product| walk::subfolders(&product.join("Application")))
+        .map(|version| version.join("Installer"))
+        .filter(|installer| installer.join("setup.exe").is_file())
+        .map(|installer| installer.join("chrome.7z"))
+        .filter(|archive| is_older_than(WEEK, archive));
+    Draft::new(
+        Group::Apps,
+        "browser-installers",
+        Text::new("Used browser installers", "Instaladores de navegadores já usados"),
+        Text::new(
+            "The archive each browser was installed from. Only an offline repair needs it.",
+            "O pacote de onde cada navegador foi instalado. Só um reparo sem internet precisa dele.",
+        ),
+    )
+    .cost(Cost::Download)
+    .trees(archives)
+}
+
+/// Content that Unity games fetch from their servers: `<game>\\<bundle>\\<hash>`
+/// with `__data` and `__info` inside.
+fn unity_downloads(machine: &Machine) -> Draft {
+    let bundles = walk::subfolders(&machine.paths.local_low.join("Unity"))
+        .into_iter()
+        .flat_map(|game| walk::subfolders(&game))
+        .filter(|bundle| {
+            let versions = walk::subfolders(bundle);
+            !versions.is_empty()
+                && versions.iter().all(|version| {
+                    let data = version.join("__data");
+                    version.join("__info").is_file() && is_older_than(MONTH, &data)
+                })
+        });
+    Draft::new(
+        Group::Apps,
+        "unity-downloads",
+        Text::new("Unity game downloads", "Conteúdo baixado por jogos Unity"),
+        Text::new(
+            "Not used for a month. The game downloads it again, unless its servers have closed.",
+            "Sem uso há um mês. O jogo baixa de novo, a não ser que o servidor dele tenha fechado.",
+        ),
+    )
+    .cost(Cost::Download)
+    .not_recommended()
+    .trees(bundles)
+}
+
+fn is_older_than(age: Duration, path: &Path) -> bool {
+    let written = path.metadata().and_then(|metadata| metadata.modified());
+    written.is_ok_and(|time| time.elapsed().is_ok_and(|elapsed| elapsed > age))
 }
 
 fn slug(name: &str) -> String {

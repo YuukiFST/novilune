@@ -33,6 +33,8 @@ pub struct Settings {
     /// Items the user ticked although they are not recommended. Never holds a
     /// `Cost::Permanent` item: those are chosen every time.
     pub opted_in: BTreeSet<ItemKey>,
+    /// Items the user asked never to clean.
+    pub kept: BTreeSet<ItemKey>,
 }
 
 /// English, 24 hours, 14 days.
@@ -46,15 +48,19 @@ impl Default for Settings {
             project_idle_days: 14,
             opted_out: BTreeSet::new(),
             opted_in: BTreeSet::new(),
+            kept: BTreeSet::new(),
         }
     }
 }
 
 impl Settings {
     /// Whether `item` starts selected: the user's last choice, or else the
-    /// recommendation. A permanent item never does.
+    /// recommendation. A permanent or kept item never does.
     pub fn selects(&self, item: &Item) -> bool {
-        if item.cost == Cost::Permanent || self.opted_out.contains(&item.key) {
+        if item.cost == Cost::Permanent
+            || self.kept.contains(&item.key)
+            || self.opted_out.contains(&item.key)
+        {
             return false;
         }
         item.recommended || self.opted_in.contains(&item.key)

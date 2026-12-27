@@ -81,15 +81,15 @@ fn an_app_with_many_caches_is_one_item() {
 fn links_are_removed_but_never_followed() {
     let sandbox = Sandbox::new();
     sandbox.file("D/photos/wedding.jpg", 400);
-    sandbox.file(&format!("{LOCAL}/npm-cache/index"), 1);
-    sandbox.junction(&format!("{LOCAL}/npm-cache/photos"), "D/photos");
+    sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/index"), 1);
+    sandbox.junction(&format!("{LOCAL}/npm-cache/_cacache/photos"), "D/photos");
     // A cache folder that is itself a link to somewhere else.
     sandbox.junction(&format!("{LOCAL}/pip/Cache"), "D/photos");
 
     sandbox.clean(&["--all"]);
 
     assert!(sandbox.has("D/photos/wedding.jpg"));
-    assert!(!sandbox.has(&format!("{LOCAL}/npm-cache/photos")));
+    assert!(!sandbox.has(&format!("{LOCAL}/npm-cache/_cacache/photos")));
     assert!(sandbox.has(&format!("{LOCAL}/pip/Cache/wedding.jpg")));
 }
 
@@ -107,16 +107,16 @@ fn a_link_on_the_way_to_a_cache_does_not_reach_personal_files() {
 #[test]
 fn read_only_and_deeply_nested_files_go() {
     let sandbox = Sandbox::new();
-    let read_only = sandbox.file(&format!("{LOCAL}/npm-cache/read-only"), 1);
+    let read_only = sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/read-only"), 1);
     let mut permissions = fs::metadata(&read_only).unwrap().permissions();
     permissions.set_readonly(true);
     fs::set_permissions(&read_only, permissions).unwrap();
     let nested = "a-folder-with-a-rather-long-name/".repeat(12);
-    sandbox.file(&format!("{LOCAL}/npm-cache/{nested}package.json"), 1);
+    sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/{nested}package.json"), 1);
 
     sandbox.clean(&["--only", "dev/npm"]);
 
-    let cache = sandbox.path(&format!("{LOCAL}/npm-cache"));
+    let cache = sandbox.path(&format!("{LOCAL}/npm-cache/_cacache"));
     assert!(cache.is_dir(), "the root of the cache stays");
     assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
 }
@@ -125,14 +125,14 @@ fn read_only_and_deeply_nested_files_go() {
 fn files_in_use_are_skipped_and_the_rest_goes() {
     use std::os::windows::fs::OpenOptionsExt;
     let sandbox = Sandbox::new();
-    let in_use = sandbox.file(&format!("{LOCAL}/npm-cache/in-use"), 1);
-    sandbox.file(&format!("{LOCAL}/npm-cache/idle"), 1);
+    let in_use = sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/in-use"), 1);
+    sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/idle"), 1);
     let _held = fs::OpenOptions::new().read(true).share_mode(0).open(&in_use).unwrap();
 
     sandbox.clean(&["--only", "dev/npm"]);
 
     assert!(in_use.exists());
-    assert!(!sandbox.has(&format!("{LOCAL}/npm-cache/idle")));
+    assert!(!sandbox.has(&format!("{LOCAL}/npm-cache/_cacache/idle")));
 }
 
 #[test]

@@ -102,6 +102,30 @@ fn only_the_files_of_electron_updater_leave_an_updater_folder() {
     assert!(sandbox.has(&format!("{LOCAL}/firmware-updater/devices.db")));
 }
 
+/// electron-updater installs what `pending` holds when the app opens again.
+#[test]
+fn an_update_that_was_just_downloaded_stays() {
+    let sandbox = Sandbox::new();
+    sandbox.file(&format!("{LOCAL}/notes-updater/pending/update.exe"), 2);
+
+    sandbox.clean(&["--all"]);
+
+    assert!(sandbox.has(&format!("{LOCAL}/notes-updater/pending/update.exe")));
+}
+
+#[test]
+fn what_the_user_asked_never_to_clean_stays() {
+    let sandbox = Sandbox::new();
+    let cached = format!("{LOCAL}/pip/Cache/wheel");
+    sandbox.file(&cached, 30);
+    let settings = sandbox.file(&format!("{LOCAL}/Novilune/settings.json"), 0);
+    std::fs::write(settings, r#"{"kept":["dev/pip"]}"#).unwrap();
+
+    sandbox.clean(&["--all"]);
+
+    assert!(sandbox.has(&cached));
+}
+
 #[test]
 fn an_installed_electron_app_without_an_exe_beside_it_keeps_its_modules() {
     let sandbox = Sandbox::new();
@@ -128,7 +152,7 @@ fn novilune_in_the_root_of_a_drive_or_in_the_home_folder_still_cleans() {
         fs::create_dir_all(program.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_novilune-cli"), &program).unwrap();
         let project = rust_project(&sandbox, "idle");
-        sandbox.file(&format!("{LOCAL}/npm-cache/index"), 1);
+        sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/index"), 1);
 
         let output = Command::new(&program)
             .args(["clean", "--yes"])
@@ -139,7 +163,7 @@ fn novilune_in_the_root_of_a_drive_or_in_the_home_folder_still_cleans() {
 
         assert!(output.status.success(), "{output:?}");
         assert!(!sandbox.has(&format!("{project}/target")), "{place}");
-        assert!(!sandbox.has(&format!("{LOCAL}/npm-cache/index")), "{place}");
+        assert!(!sandbox.has(&format!("{LOCAL}/npm-cache/_cacache/index")), "{place}");
         assert!(program.exists());
     }
 }
@@ -158,20 +182,20 @@ fn an_age_beyond_the_calendar_deletes_nothing() {
 #[test]
 fn all_leaves_what_the_user_turned_off() {
     let sandbox = Sandbox::new();
-    sandbox.file(&format!("{LOCAL}/npm-cache/index"), 1);
+    sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/index"), 1);
     sandbox.file(&format!("{LOCAL}/pip/Cache/index"), 1);
     write_settings(&sandbox, &json!({ "opted_out": ["dev/npm"] }));
 
     sandbox.clean(&["--all"]);
 
-    assert!(sandbox.has(&format!("{LOCAL}/npm-cache/index")));
+    assert!(sandbox.has(&format!("{LOCAL}/npm-cache/_cacache/index")));
     assert!(!sandbox.has(&format!("{LOCAL}/pip/Cache/index")));
 }
 
 #[test]
 fn the_report_appears_even_when_the_history_cannot_be_saved() {
     let sandbox = Sandbox::new();
-    sandbox.file(&format!("{LOCAL}/npm-cache/index"), 1);
+    sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/index"), 1);
     fs::create_dir_all(sandbox.path(&format!("{LOCAL}/Novilune/history.json"))).unwrap();
 
     let output = sandbox.run(&["clean", "--yes", "--json"]);
@@ -186,11 +210,11 @@ fn the_report_appears_even_when_the_history_cannot_be_saved() {
 fn a_file_with_a_name_elsewhere_frees_nothing() {
     let sandbox = Sandbox::new();
     let link = |original: &Path, name: &str| fs::hard_link(original, sandbox.path(name)).unwrap();
-    let shared = sandbox.file(&format!("{LOCAL}/npm-cache/shared"), 1);
+    let shared = sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/shared"), 1);
     link(&shared, "D/shared");
     // Both names of this one go, so its ten bytes are freed once.
-    let twice = sandbox.file(&format!("{LOCAL}/npm-cache/twice"), 1);
-    link(&twice, &format!("{LOCAL}/npm-cache/twice-again"));
+    let twice = sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/twice"), 1);
+    link(&twice, &format!("{LOCAL}/npm-cache/_cacache/twice-again"));
 
     assert_eq!(sandbox.scan()[0]["bytes"], 10);
     let output = sandbox.run(&["clean", "--yes", "--json"]);
@@ -204,7 +228,7 @@ fn a_file_with_a_name_elsewhere_frees_nothing() {
 #[test]
 fn a_cleaning_that_finds_everything_in_use_says_so() {
     let sandbox = Sandbox::new();
-    let in_use = sandbox.file(&format!("{LOCAL}/npm-cache/in-use"), 1);
+    let in_use = sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/in-use"), 1);
     let _held = fs::OpenOptions::new().read(true).share_mode(0).open(&in_use).unwrap();
 
     let output = sandbox.run(&["clean", "--yes"]);
@@ -216,8 +240,8 @@ fn a_cleaning_that_finds_everything_in_use_says_so() {
 #[test]
 fn a_folder_that_stays_because_it_is_in_use_is_counted() {
     let sandbox = Sandbox::new();
-    sandbox.file(&format!("{LOCAL}/npm-cache/package/index"), 1);
-    let folder = sandbox.path(&format!("{LOCAL}/npm-cache/package"));
+    sandbox.file(&format!("{LOCAL}/npm-cache/_cacache/package/index"), 1);
+    let folder = sandbox.path(&format!("{LOCAL}/npm-cache/_cacache/package"));
     // A program working in a folder holds it like this.
     let mut worker = Command::new("cmd")
         .args(["/c", "pause"])

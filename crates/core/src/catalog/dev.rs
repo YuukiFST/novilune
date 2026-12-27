@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::versions::{name_and_version, parse_version, superseded};
 use super::{Draft, Machine, below, file_name};
@@ -18,6 +19,8 @@ const PLAYWRIGHT_BROWSERS: &[&str] = &[
     "webkit",
     "winldd",
 ];
+
+const TWO_WEEKS: Duration = Duration::from_secs(14 * 86_400);
 
 fn dev(slug: &str, name: Text, about: Text) -> Draft {
     Draft::new(Group::Dev, slug, name, about)
@@ -88,7 +91,9 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
 fn package_managers(machine: &Machine) -> Vec<Draft> {
     let (local, user) = (&machine.paths.local, &machine.paths.user);
     vec![
-        package_cache("npm", "npm").contents([local.join("npm-cache")]),
+        // Beside them, npm-cache\_npx holds the programs that npx runs in place.
+        package_cache("npm", "npm")
+            .contents(below(local, &["npm-cache\\_cacache", "npm-cache\\_logs"])),
         package_cache("yarn", "Yarn")
             .contents(below(local, &["Yarn\\Cache", "Yarn\\Berry\\cache"])),
         package_cache("pnpm-metadata", "pnpm").contents([local.join("pnpm-cache")]),
@@ -96,7 +101,7 @@ fn package_managers(machine: &Machine) -> Vec<Draft> {
         package_cache("node-gyp", "node-gyp").contents([local.join("node-gyp\\Cache")]),
         package_cache("typescript", "TypeScript").contents([local.join("Microsoft\\TypeScript")]),
         package_cache("pip", "pip").contents([local.join("pip\\Cache")]),
-        package_cache("uv", "uv").contents(below(local, &["uv\\cache", "hermes\\cache\\uv"])),
+        package_cache("uv", "uv").contents(uv_cache(machine)),
         // The virtual environments of Poetry live in the same Cache folder.
         package_cache("poetry", "Poetry")
             .contents(below(local, &["pypoetry\\Cache\\cache", "pypoetry\\Cache\\artifacts"])),
@@ -107,12 +112,33 @@ fn package_managers(machine: &Machine) -> Vec<Draft> {
         package_cache("android", "Android SDK Manager").contents([user.join(".android\\cache")]),
         package_cache("deno", "Deno").trees(deno_caches(machine)),
         large_download("nuget", "NuGet").contents([user.join(".nuget\\packages")]),
-        large_download("go-modules", "Go modules").contents([user.join("go\\pkg\\mod\\cache")]),
+        large_download("go-modules", "Go modules").contents([go_modules(machine)]),
         large_download("electron", "Electron")
             .contents(below(local, &["electron\\Cache", "electron-builder\\Cache"])),
         large_download("corepack", "Corepack").contents([local.join("node\\corepack")]),
         large_download("conda", "Conda").contents(conda_packages(machine)),
     ]
+}
+
+/// Marked by uv itself, so a variable that points elsewhere is not trusted.
+fn uv_cache(machine: &Machine) -> Vec<PathBuf> {
+    let moved = machine
+        .folder_from_env("UV_CACHE_DIR")
+        .filter(|cache| cache.join("CACHEDIR.TAG").is_file());
+    moved
+        .into_iter()
+        .chain(below(&machine.paths.local, &["uv\\cache", "hermes\\cache\\uv"]))
+        .collect()
+}
+
+/// Whole, as `go clean -modcache` does: half a module cache breaks builds.
+fn go_modules(machine: &Machine) -> PathBuf {
+    let from_path = machine.folder_from_env("GOPATH").map(|path| path.join("pkg\\mod"));
+    machine
+        .folder_from_env("GOMODCACHE")
+        .or(from_path)
+        .filter(|modules| modules.join("cache\\download").is_dir())
+        .unwrap_or_else(|| machine.paths.user.join("go\\pkg\\mod"))
 }
 
 /// The rest of the Deno folder holds `Deno.openKv` databases and Web Storage.
@@ -166,6 +192,10 @@ fn toolchains(machine: &Machine) -> Vec<Draft> {
             gradle_homes.iter().flat_map(|home| below(home, &["caches", "wrapper\\dists"])),
         ),
         build_cache("go-build", "Go build").contents([local.join("go-build")]),
+        package_cache("onnxruntime", "ONNX Runtime (Rust)")
+            .contents_older_than(TWO_WEEKS, [local.join("ort.pyke.io\\dfbin")]),
+        build_cache("vcpkg", "vcpkg").not_recommended().contents([local.join("vcpkg\\archives")]),
+        package_cache("scoop", "Scoop").contents([user.join("scoop\\cache")]),
         build_cache("sccache", "sccache").contents([local.join("Mozilla\\sccache")]),
     ]
 }
@@ -294,7 +324,11 @@ fn agent_leftovers(machine: &Machine) -> [Draft; 2] {
                 "Logs antigos já rotacionados. O atual fica.",
             ),
         )
-        .files(user.join(".t3\\userdata\\logs"), NamePattern::NumberedAfter(".ndjson.".into())),
+        .files(user.join(".t3\\userdata\\logs"), NamePattern::NumberedAfter(".ndjson.".into()))
+        .files(
+            user.join(".t3\\userdata\\logs\\provider"),
+            NamePattern::NumberedAfter(".log.".into()),
+        ),
     ]
 }
 

@@ -9,8 +9,8 @@ Disk cleaner for Windows. Finds temporary files, caches and build output, shows 
 | Group | Examples | Selected by default |
 | --- | --- | --- |
 | Windows | Temp folders, update downloads, logs, crash dumps, shader caches | Mostly |
-| Apps and browsers | Chromium and Electron caches, Firefox, Steam, old updaters | Yes |
-| Developer tools | npm, pip, uv, Cargo, Gradle, NuGet, Go, Playwright | Only what is cheap to get back |
+| Apps and browsers | Chromium and Electron caches, Firefox, Steam, Telegram, used installers | Yes |
+| Developer tools | npm, pip, uv, Cargo, Gradle, NuGet, Go, Playwright, vcpkg | Only what is cheap to get back |
 | Projects | `target`, `node_modules`, `.next`, `bin`/`obj`, Unity `Library`, `__pycache__` | Untouched for 14 days |
 | Deep clean | Recycle Bin, Windows.old, old drivers, component store | Never |
 
@@ -28,6 +28,7 @@ It also maps a drive by folder size and keeps a history of what was freed.
 - Build folders count only beside their manifest (`Cargo.toml`, `package.json`, ...).
 - Files in use, and temporary files from the last 24 hours, stay.
 - Permanent removals ask first, by name.
+- "Never clean this" keeps an item out of every cleaning.
 - No telemetry.
 
 ## Install

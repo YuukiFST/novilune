@@ -2,12 +2,14 @@
 
 use gpui::{
     Animation, AnimationExt, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Window,
-    accesskit::Role, div, ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px,
+    accesskit::Role, div, ease_out_quint, prelude::*, px,
 };
-use novilune_core::model::Group;
+use novilune_core::format;
+use novilune_core::model::{Group, Language};
 
 use crate::scrollbar::Scrollbar;
 use crate::session::Session;
+use crate::sky_view::SkyView;
 use crate::theme;
 use crate::ui::{self, Button, Tone};
 
@@ -60,11 +62,15 @@ impl Render for Confirm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
         let language = session.language();
-        let title = session.tr("These cannot be brought back", "Isto não tem volta");
+        let picks = session.permanent_picks(self.group);
+        let lost = format::size(picks.iter().map(|row| row.left()).sum(), language);
+        let title = match language {
+            Language::English => format!("{lost} cannot be brought back"),
+            Language::Portuguese => format!("{lost} não têm volta"),
+        };
         let keep_label = session.tr("Keep them", "Manter");
         let delete_label = session.tr("Delete for good", "Apagar de vez");
-        let rows: Vec<_> = session
-            .permanent_picks(self.group)
+        let rows: Vec<_> = picks
             .into_iter()
             .map(|row| {
                 let about = div()
@@ -96,7 +102,7 @@ impl Render for Confirm {
             .relative()
             .shadow_lg()
             .role(Role::AlertDialog)
-            .aria_label(title)
+            .aria_label(title.clone())
             .w_full()
             .max_w(px(460.0))
             .p(px(20.0))
@@ -128,6 +134,18 @@ impl Render for Confirm {
             )
             .child(div().flex().justify_end().gap(px(8.0)).child(keep).child(delete));
 
+        let list_start = theme::SIDEBAR_WIDTH + theme::hero_width(window);
+        // Over the list and the number, so the moon stays in sight while it
+        // turns to copper.
+        let over_list =
+            div().absolute().top_0().bottom_0().right_0().left(list_start).bg(shade.opacity(0.72));
+        let over_number = div()
+            .absolute()
+            .left(theme::SIDEBAR_WIDTH)
+            .w(theme::hero_width(window))
+            .top(theme::TITLEBAR_HEIGHT + SkyView::clearance(window))
+            .bottom_0()
+            .bg(shade.opacity(0.6));
         div()
             .absolute()
             .inset_0()
@@ -135,18 +153,15 @@ impl Render for Confirm {
             .flex()
             .items_center()
             .justify_center()
-            // Over the list, so the moon stays in sight while it turns to copper.
-            .pl(theme::SIDEBAR_WIDTH + theme::hero_width(window) + theme::GUTTER)
+            .pl(list_start + theme::GUTTER)
             .pr(theme::GUTTER)
+            .child(div().absolute().inset_0().child(over_list).child(over_number).with_animation(
+                "dim",
+                arrival(),
+                |this, shown| this.opacity(shown),
+            ))
             .child(panel.with_animation("rise", arrival(), move |this, shown| {
                 this.opacity(shown).top(px(18.0 * (1.0 - shown)))
             }))
-            .with_animation("dim", arrival(), move |this, shown| {
-                this.bg(linear_gradient(
-                    90.0,
-                    linear_color_stop(shade.opacity(0.1 * shown), 0.25),
-                    linear_color_stop(shade.opacity(0.8 * shown), 0.62),
-                ))
-            })
     }
 }

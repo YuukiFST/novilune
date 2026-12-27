@@ -243,6 +243,7 @@ impl Report {
             "recommended": item.recommended,
             "blocker": item.blocker.as_ref().map(|blocker| match blocker {
                 Blocker::NeedsAdmin => json!({ "kind": "needs-admin" }),
+                Blocker::RestartPending => json!({ "kind": "restart-pending" }),
                 Blocker::Running(name) => json!({ "kind": "running", "name": name }),
             }),
             "bytes": measured.tally.map(|tally| tally.bytes),

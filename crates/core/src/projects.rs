@@ -38,7 +38,9 @@ const COMMON_ROOTS: &[&str] = &[
 
 /// Created by editors in the home folder.
 const HOME_ROOTS: &[&str] = &[
+    ".local\\share\\opencode\\worktree",
     ".t3\\scratch",
+    ".t3\\worktrees",
     "AndroidStudioProjects",
     "CLionProjects",
     "GolandProjects",

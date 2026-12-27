@@ -176,6 +176,7 @@ impl Render for SettingsView {
         let page =
             div().id("settings").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(
                 div()
+                    .max_w(px(780.0))
                     .pt(px(8.0))
                     .px(theme::GUTTER)
                     .pb(theme::GUTTER)

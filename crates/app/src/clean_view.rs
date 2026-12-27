@@ -1,6 +1,7 @@
 //! The main page: the moon, what the selection frees, and everything found.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui::{
     AnimationExt, AnyElement, Context, Entity, EventEmitter, FocusHandle, Rgba, ScrollStrategy,
@@ -19,6 +20,9 @@ use crate::shell::{CleanRequested, Collapse, CursorDown, CursorUp, Expand, Toggl
 use crate::sky_view::{Scene, SkyView};
 use crate::ui::{self, Button, Tone};
 use crate::{system, theme};
+
+/// After a cleaning ends, how long the main button ignores presses.
+const SETTLING: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Line {
@@ -130,20 +134,36 @@ impl CleanView {
             .child(div().h(SkyView::clearance(window) + px(18.0)).flex_none())
             .child(number)
             .child(div().text_center().text_color(theme::TEXT_SECONDARY).child(caption))
-            .child(div().mt(px(18.0)).w_full().child(self.primary_action(session, cx)))
-            .child(div().flex_1())
-            .children(drive_bar(session))
+            // Keeps its height without words, so the button never moves.
+            .child(
+                div()
+                    .h(px(18.0))
+                    .text_size(theme::TEXT_SMALL)
+                    .text_color(theme::TEXT_MUTED)
+                    .children(split_by_drive(session)),
+            )
+            .child(div().mt(px(14.0)).w_full().child(self.primary_action(session, cx)))
+            .children(drive_bar(session).map(|bar| div().mt(px(26.0)).w_full().child(bar)))
     }
 
     fn primary_action(&self, session: &Session, cx: &Context<Self>) -> Button {
-        let label = match session.stage {
-            Stage::Scanning => session.tr("Looking…", "Procurando…"),
-            Stage::Ready => session.tr("Clean", "Limpar"),
-            Stage::Cleaning => session.tr("Stop", "Parar"),
-            Stage::Done => session.tr("Look again", "Procurar de novo"),
+        let selected = session.totals(None);
+        let more = session.stage == Stage::Done && selected.selected_items > 0;
+        let size = format::size(selected.selected, session.language());
+        let label = match (session.stage, session.language()) {
+            (Stage::Scanning, _) => session.tr("Looking…", "Procurando…").to_owned(),
+            (Stage::Ready, _) => session.tr("Clean", "Limpar").to_owned(),
+            (Stage::Cleaning, _) => session.tr("Stop", "Parar").to_owned(),
+            (Stage::Done, _) if more && session.was_stopped => {
+                session.tr("Continue", "Continuar").to_owned()
+            }
+            (Stage::Done, Language::English) if more => format!("Clean {size} more"),
+            (Stage::Done, Language::Portuguese) if more => format!("Limpar mais {size}"),
+            (Stage::Done, _) => session.tr("Look again", "Procurar de novo").to_owned(),
         };
-        let nothing = session.stage == Stage::Ready && session.totals(None).selected_items == 0;
-        let tone = if session.stage == Stage::Cleaning { Tone::Secondary } else { Tone::Primary };
+        let nothing = session.stage == Stage::Ready && selected.selected_items == 0;
+        let calm = session.stage == Stage::Cleaning || (session.stage == Stage::Done && !more);
+        let tone = if calm { Tone::Secondary } else { Tone::Primary };
         Button::new("primary", label, tone)
             .wide()
             .progress(
@@ -151,11 +171,19 @@ impl CleanView {
                     .then(|| share(session.freed.bytes, session.planned)),
             )
             .disabled(nothing || session.stage == Stage::Scanning)
-            .on_click(cx.listener(|this, _, _, cx| match this.session.read(cx).stage {
-                Stage::Ready => cx.emit(CleanRequested(None)),
-                Stage::Cleaning => this.session.update(cx, |session, _| session.stop()),
-                Stage::Done => this.session.update(cx, |session, cx| session.scan(cx)),
-                Stage::Scanning => {}
+            .on_click(cx.listener(|this, _, _, cx| {
+                let session = this.session.read(cx);
+                match session.stage {
+                    Stage::Ready => cx.emit(CleanRequested(None)),
+                    Stage::Cleaning => this.session.update(cx, |session, _| session.stop()),
+                    // The button changed under the pointer of someone pressing Stop.
+                    Stage::Done if session.finished_at.elapsed() < SETTLING => {}
+                    Stage::Done if session.totals(None).selected_items > 0 => {
+                        cx.emit(CleanRequested(None));
+                    }
+                    Stage::Done => this.session.update(cx, |session, cx| session.scan(cx)),
+                    Stage::Scanning => {}
+                }
             }))
     }
 
@@ -298,13 +326,45 @@ fn headline(session: &Session) -> (u64, String) {
 
 fn done_caption(session: &Session) -> String {
     let seconds = session.took.as_secs().max(1);
-    let mut text = format!("{} {seconds} s", session.tr("freed in", "liberados em"));
+    let freed = match session.was_stopped {
+        true => session.tr("freed before it stopped", "liberados antes de parar").to_owned(),
+        false => format!("{} {seconds} s", session.tr("freed in", "liberados em")),
+    };
+    let mut parts = vec![freed];
+    if session.failures > 0 {
+        parts.push(match (session.failures, session.language()) {
+            (1, Language::English) => "1 item failed".to_owned(),
+            (count, Language::English) => format!("{count} items failed"),
+            (1, Language::Portuguese) => "1 item falhou".to_owned(),
+            (count, Language::Portuguese) => format!("{count} itens falharam"),
+        });
+    }
     if session.freed.skipped > 0 {
         let kept = format::count(session.freed.skipped, session.language());
         let stayed = session.tr("files in use stayed", "arquivos em uso ficaram");
-        text += &format!(". {kept} {stayed}");
+        parts.push(format!("{kept} {stayed}"));
     }
-    text
+    parts.join(". ")
+}
+
+/// Where the selection is, when not all of it is on the Windows drive.
+fn split_by_drive(session: &Session) -> Option<String> {
+    let selected = session.totals(None).selected;
+    let here = session.selected_on_system_drive();
+    let elsewhere = selected.saturating_sub(here);
+    if session.stage != Stage::Ready || share(elsewhere, selected) < 0.02 {
+        return None;
+    }
+    if share(here, selected) < 0.02 {
+        return Some(session.tr("on other drives", "em outros discos").to_owned());
+    }
+    let language = session.language();
+    let drive = system::drive_label(&session.paths.system_drive);
+    let (here, elsewhere) = (format::size(here, language), format::size(elsewhere, language));
+    Some(match language {
+        Language::English => format!("{here} on {drive}, {elsewhere} on other drives"),
+        Language::Portuguese => format!("{here} em {drive}, {elsewhere} em outros discos"),
+    })
 }
 
 fn unlock_button(locked: u64, session: &Session, cx: &Context<CleanView>) -> impl IntoElement {
@@ -331,6 +391,10 @@ fn drive_bar(session: &Session) -> Option<impl IntoElement> {
         Stage::Ready => session.selected_on_system_drive().min(used),
         _ => 0,
     };
+    let gained = match session.stage {
+        Stage::Done => space.free.saturating_sub(session.free_before),
+        _ => 0,
+    };
     let labels = div()
         .flex()
         .gap(px(8.0))
@@ -345,6 +409,10 @@ fn drive_bar(session: &Session) -> Option<impl IntoElement> {
             format::size(space.free, language),
             session.tr("free", "livres")
         )))
+        .when(gained > 0, |this| {
+            let gained = format::size(gained, language);
+            this.child(div().text_color(theme::MOONLIGHT).child(format!("+{gained}")))
+        })
         .when(planned > 0, |this| {
             let after = format::size(space.free + planned, language);
             this.child(
@@ -369,7 +437,7 @@ fn drive_bar(session: &Session) -> Option<impl IntoElement> {
         .overflow_hidden()
         .bg(theme::veil(0.06))
         .child(segment("used", used - planned, theme::CONTROL_EDGE))
-        .child(segment("planned", planned, theme::MOONLIGHT));
+        .child(segment("planned", planned + gained, theme::MOONLIGHT));
     Some(div().w_full().flex().flex_col().gap(px(8.0)).child(labels).child(bar))
 }
 

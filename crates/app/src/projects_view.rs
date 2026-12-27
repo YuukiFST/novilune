@@ -10,9 +10,9 @@ use novilune_core::format;
 use novilune_core::model::{Artifact, Blocker, Group, Language};
 
 use crate::figures;
-use crate::found_line::{Place, light};
+use crate::found_line::{Place, light, row_mark, toggled};
 use crate::icons::{Icon, icon};
-use crate::row::{Mark, RowState};
+use crate::row::RowState;
 use crate::scrollbar::Scrollbar;
 use crate::session::{Session, Stage};
 use crate::shell::{CleanRequested, CursorDown, CursorUp, ToggleRow};
@@ -245,12 +245,12 @@ impl ProjectsView {
             _ => None,
         };
         let detail = blocked.unwrap_or_else(|| ui::shorten_path(&path.display().to_string(), 72));
+        let done = matches!(row.state, RowState::Cleaned(_));
         let idle = match (&row.state, artifact.idle_days) {
             (RowState::Cleaned(_), _) => session.tr("clean", "limpo").to_string(),
             (_, Some(days)) => days_ago(days, session.language()),
             (_, None) => "—".to_string(),
         };
-        let mark = if row.picked() { Mark::All } else { Mark::Empty };
         let hover_group = SharedString::from(format!("project-{index}"));
         let label: SharedString = session.tr("Show in Explorer", "Mostrar no Explorer").into();
         let reveal = ui::icon_button("reveal", Icon::FolderOpen, label).tab_stop(false).on_click(
@@ -259,14 +259,23 @@ impl ProjectsView {
                 system::show_in_explorer(&this.session, &path, cx);
             }),
         );
-        let words = div().flex_1().min_w_0().child(div().truncate().child(name.clone())).child(
-            div()
-                .truncate()
-                .text_size(theme::TEXT_SMALL)
-                .line_height(px(16.0))
-                .text_color(theme::TEXT_MUTED)
-                .child(detail),
-        );
+        let words = div()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .truncate()
+                    .when(done, |this| this.text_color(theme::TEXT_SECONDARY))
+                    .child(name.clone()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(theme::TEXT_SMALL)
+                    .line_height(px(16.0))
+                    .text_color(if done { theme::TEXT_MUTED } else { theme::TEXT_ON_LIGHT })
+                    .child(detail),
+            );
 
         let line = div()
             .id(("project", index))
@@ -274,7 +283,7 @@ impl ProjectsView {
             .group(hover_group.clone())
             .role(Role::CheckBox)
             .aria_label(name)
-            .aria_selected(row.picked())
+            .aria_toggled(toggled(row))
             .h(theme::ROW_HEIGHT)
             .w_full()
             .px(px(12.0))
@@ -285,12 +294,11 @@ impl ProjectsView {
             .cursor_pointer()
             .hover(|style| style.bg(theme::veil(0.045)))
             .when(place.focused, |this| this.border_1().border_color(theme::MOONLIGHT).px(px(11.0)))
-            .when(matches!(row.state, RowState::Cleaned(_)), |this| this.opacity(0.55))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.session.update(cx, |session, cx| session.toggle(index, cx));
             }))
             .child(light(row, session))
-            .child(ui::checkbox(mark, row.selectable()))
+            .child(row_mark(row))
             .child(words)
             .child(
                 div().invisible().group_hover(hover_group, |style| style.visible()).child(reveal),
@@ -307,7 +315,11 @@ impl ProjectsView {
                     .text_color(theme::TEXT_SECONDARY)
                     .child(idle),
             )
-            .child(ui::size_cell(row.bytes(), session.language(), theme::TEXT));
+            .child(ui::size_cell(
+                row.bytes(),
+                session.language(),
+                if done { theme::TEXT_MUTED } else { theme::TEXT },
+            ));
         figures::arrive(line, place.arrival, session.listed_at.elapsed())
     }
 }

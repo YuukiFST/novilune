@@ -159,6 +159,8 @@ pub enum Blocker {
     NeedsAdmin,
     /// Display name of the process that is using it.
     Running(String),
+    /// Windows finishes an update with these files on the next start.
+    RestartPending,
 }
 
 /// Stable across runs: `apps/discord`, `project/rust/e:\dev\foo`.

@@ -1,0 +1,4 @@
+# The Visual C++ runtime goes inside the programs, so that they open on a
+# Windows that never installed it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static"]

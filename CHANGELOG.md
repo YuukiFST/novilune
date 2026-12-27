@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Novilune opens on a Windows without the Visual C++ Redistributable, instead of asking for `VCRUNTIME140.dll`.
+
 ## 0.2.1
 
 ### Faster

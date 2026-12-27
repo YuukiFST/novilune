@@ -10,6 +10,7 @@ mod icons;
 mod moon;
 mod projects_view;
 mod row;
+mod scrollbar;
 mod session;
 mod settings_view;
 mod shell;

@@ -1,11 +1,12 @@
 //! Asks before something that cannot be brought back is removed.
 
 use gpui::{
-    Animation, AnimationExt, Context, Entity, EventEmitter, FocusHandle, Window, accesskit::Role,
-    div, ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px,
+    Animation, AnimationExt, Context, Entity, EventEmitter, FocusHandle, ScrollHandle, Window,
+    accesskit::Role, div, ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use novilune_core::model::Group;
 
+use crate::scrollbar::Scrollbar;
 use crate::session::Session;
 use crate::theme;
 use crate::ui::{self, Button, Tone};
@@ -21,6 +22,7 @@ pub struct Confirm {
     group: Option<Group>,
     keep: FocusHandle,
     delete: FocusHandle,
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<Answer> for Confirm {}
@@ -34,7 +36,13 @@ impl Confirm {
     ) -> Self {
         let keep = cx.focus_handle().tab_stop(true);
         window.focus(&keep, cx);
-        Self { session, group, keep, delete: cx.focus_handle().tab_stop(true) }
+        Self {
+            session,
+            group,
+            keep,
+            delete: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
+        }
     }
 
     /// The dialog has two stops, so Tab and Shift+Tab both go to the other one.
@@ -105,7 +113,19 @@ impl Render for Confirm {
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .child(title),
             )
-            .child(div().id("confirm-items").max_h(px(300.0)).overflow_y_scroll().children(rows))
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .id("confirm-items")
+                            .max_h(px(300.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .children(rows),
+                    )
+                    .child(Scrollbar::new("confirm-bar", &self.scroll).outset(px(16.0))),
+            )
             .child(div().flex().justify_end().gap(px(8.0)).child(keep).child(delete));
 
         div()

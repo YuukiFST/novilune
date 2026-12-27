@@ -1,10 +1,14 @@
 //! Preferences. Every change applies and saves at once.
 
-use gpui::{Context, Div, Entity, PathPromptOptions, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    Context, Div, Entity, PathPromptOptions, ScrollHandle, SharedString, Window, div, prelude::*,
+    px,
+};
 use novilune_core::accessibility::Motion;
 use novilune_core::model::Language;
 
 use crate::icons::Icon;
+use crate::scrollbar::Scrollbar;
 use crate::session::Session;
 use crate::theme;
 use crate::ui::{self, Button, Segment, Tone};
@@ -13,12 +17,13 @@ const REPOSITORY: &str = "https://github.com/YuukiFST/novilune";
 
 pub struct SettingsView {
     session: Entity<Session>,
+    scroll: ScrollHandle,
 }
 
 impl SettingsView {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
-        Self { session }
+        Self { session, scroll: ScrollHandle::new() }
     }
 
     fn add_folder(&mut self, cx: &mut Context<Self>) {
@@ -168,46 +173,48 @@ impl Render for SettingsView {
         )
         .on_click(|_, _, cx| cx.open_url(REPOSITORY));
 
-        div().id("settings").size_full().overflow_y_scroll().child(
-            div()
-                .pt(px(8.0))
-                .px(theme::GUTTER)
-                .pb(theme::GUTTER)
-                .child(ui::page_title(session.tr("Settings", "Ajustes"), version).pb(px(14.0)))
-                .child(setting(session.tr("Language", "Idioma"), "", language))
-                .child(setting(session.tr("Animations", "Animações"), "", motion))
-                .child(setting(
-                    session.tr("Temporary files", "Arquivos temporários"),
-                    session.tr(
-                        "Only remove what has not changed for this long",
-                        "Só remove o que não muda há este tempo",
+        let page =
+            div().id("settings").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(
+                div()
+                    .pt(px(8.0))
+                    .px(theme::GUTTER)
+                    .pb(theme::GUTTER)
+                    .child(ui::page_title(session.tr("Settings", "Ajustes"), version).pb(px(14.0)))
+                    .child(setting(session.tr("Language", "Idioma"), "", language))
+                    .child(setting(session.tr("Animations", "Animações"), "", motion))
+                    .child(setting(
+                        session.tr("Temporary files", "Arquivos temporários"),
+                        session.tr(
+                            "Only remove what has not changed for this long",
+                            "Só remove o que não muda há este tempo",
+                        ),
+                        temp_age,
+                    ))
+                    .child(setting(
+                        session.tr("Idle projects", "Projetos parados"),
+                        session.tr(
+                            "Select build output of projects untouched for this long",
+                            "Seleciona builds de projetos sem edição há este tempo",
+                        ),
+                        idle_age,
+                    ))
+                    .child(setting(
+                        session.tr("Project folders", "Pastas de projetos"),
+                        session.tr(
+                            "Searched besides the usual ones, like Documents and source",
+                            "Procuradas além das comuns, como Documentos e source",
+                        ),
+                        self.folders(cx),
+                    ))
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(theme::HAIRLINE)
+                            .pt(px(14.0))
+                            .flex()
+                            .child(source),
                     ),
-                    temp_age,
-                ))
-                .child(setting(
-                    session.tr("Idle projects", "Projetos parados"),
-                    session.tr(
-                        "Select build output of projects untouched for this long",
-                        "Seleciona builds de projetos sem edição há este tempo",
-                    ),
-                    idle_age,
-                ))
-                .child(setting(
-                    session.tr("Project folders", "Pastas de projetos"),
-                    session.tr(
-                        "Searched besides the usual ones, like Documents and source",
-                        "Procuradas além das comuns, como Documentos e source",
-                    ),
-                    self.folders(cx),
-                ))
-                .child(
-                    div()
-                        .border_t_1()
-                        .border_color(theme::HAIRLINE)
-                        .pt(px(14.0))
-                        .flex()
-                        .child(source),
-                ),
-        )
+            );
+        div().relative().size_full().child(page).child(Scrollbar::new("settings-bar", &self.scroll))
     }
 }

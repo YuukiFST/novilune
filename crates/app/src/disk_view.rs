@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, ClipboardItem, Context, Entity, SharedString, SpringAnimation, Window,
-    accesskit::Role, div, ease_out_quint, prelude::*, px,
+    Animation, AnimationExt, ClipboardItem, Context, Entity, ScrollHandle, SharedString,
+    SpringAnimation, Window, accesskit::Role, div, ease_out_quint, prelude::*, px,
 };
 use novilune_core::disk::{self, Node, Space, Tip};
 use novilune_core::format;
@@ -16,6 +16,7 @@ use novilune_core::model::{Cancel, Language};
 
 use crate::figures;
 use crate::icons::{Icon, icon};
+use crate::scrollbar::Scrollbar;
 use crate::session::{Session, share};
 use crate::tiles::{Flight, MAX_TILES, TILE_GAP, Zoom, contents, moonlit, place};
 use crate::treemap::{Tile, squarify};
@@ -41,6 +42,7 @@ pub struct DiskView {
     /// Child positions from the root of the map to the folder on screen.
     trail: Vec<usize>,
     tips: Option<Vec<Tip>>,
+    tips_scroll: ScrollHandle,
     copied: Option<usize>,
     cancel: Cancel,
     zoom: Option<Zoom>,
@@ -60,6 +62,7 @@ impl DiskView {
             map: Map::Missing,
             trail: Vec::new(),
             tips: None,
+            tips_scroll: ScrollHandle::new(),
             copied: None,
             cancel: Cancel::default(),
             zoom: None,
@@ -454,18 +457,24 @@ impl DiskView {
         });
         Some(
             div()
-                .id("tips")
+                .relative()
                 .w(px(TIPS_WIDTH))
                 .h_full()
                 .flex_none()
-                .overflow_y_scroll()
                 .child(
                     div()
-                        .text_size(px(14.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(session.tr("Worth doing yourself", "Vale fazer por conta própria")),
+                        .id("tips")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.tips_scroll)
+                        .child(
+                            div().text_size(px(14.0)).font_weight(gpui::FontWeight::MEDIUM).child(
+                                session.tr("Worth doing yourself", "Vale fazer por conta própria"),
+                            ),
+                        )
+                        .children(cards),
                 )
-                .children(cards),
+                .child(Scrollbar::new("tips-bar", &self.tips_scroll).outset(px(18.0))),
         )
     }
 }

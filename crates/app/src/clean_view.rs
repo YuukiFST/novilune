@@ -13,6 +13,7 @@ use novilune_core::model::{Group, Language};
 use crate::figures;
 use crate::found_line::{self, Place};
 use crate::icons::Icon;
+use crate::scrollbar::Scrollbar;
 use crate::session::{Session, Stage, share};
 use crate::shell::{CleanRequested, Collapse, CursorDown, CursorUp, Expand, ToggleRow};
 use crate::sky_view::{Scene, SkyView};
@@ -247,11 +248,13 @@ impl CleanView {
             .relative()
             .flex_1()
             .min_h_0()
-            .child(ui::scroll_thumb(&self.scroll))
             .child(
                 uniform_list("lines", count, cx.processor(Self::render_lines))
                     .track_scroll(&self.scroll)
                     .size_full(),
+            )
+            .child(
+                Scrollbar::new("lines-bar", &self.scroll.0.borrow().base_handle).outset(px(12.0)),
             )
     }
 }

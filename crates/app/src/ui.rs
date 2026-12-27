@@ -2,10 +2,10 @@
 //! disabled states.
 
 use gpui::{
-    AnimationExt, AnyView, App, Background, Bounds, BoxShadow, ClickEvent, Div, ElementId,
-    FocusHandle, FontFeatureTag, FontFeatures, Hsla, Pixels, Rgba, SharedString, SpringAnimation,
-    Stateful, StyleRefinement, UniformListScrollHandle, Window, accesskit::Role, canvas, div, fill,
-    linear_color_stop, linear_gradient, point, prelude::*, px, relative, size,
+    AnimationExt, AnyView, App, Background, BoxShadow, ClickEvent, Div, ElementId, FocusHandle,
+    FontFeatureTag, FontFeatures, Hsla, Pixels, Rgba, SharedString, SpringAnimation, Stateful,
+    StyleRefinement, Window, accesskit::Role, div, linear_color_stop, linear_gradient, point,
+    prelude::*, px, relative,
 };
 use novilune_core::format;
 use novilune_core::model::Language;
@@ -407,31 +407,6 @@ pub fn shorten_path(path: &str, limit: usize) -> String {
     let start: String = path.chars().take(head).collect();
     let end: String = path.chars().skip(length - tail).collect();
     format!("{start}…{end}")
-}
-
-/// Shows how far a list is scrolled, only when it overflows.
-pub fn scroll_thumb(list: &UniformListScrollHandle) -> impl IntoElement {
-    let handle = list.0.borrow().base_handle.clone();
-    canvas(
-        |_, _, _| {},
-        move |lane: Bounds<Pixels>, _, window, _| {
-            let hidden = handle.max_offset().y;
-            if hidden <= px(0.5) {
-                return;
-            }
-            let view = lane.size.height;
-            let length = (view * (view / (view + hidden))).max(px(28.0));
-            let progress = (-handle.offset().y / hidden).clamp(0.0, 1.0);
-            let top = lane.top() + (view - length) * progress;
-            let thumb = Bounds::new(point(lane.left(), top), size(lane.size.width, length));
-            window.paint_quad(fill(thumb, theme::veil(0.18)).corner_radii(px(2.0)));
-        },
-    )
-    .absolute()
-    .top_0()
-    .bottom_0()
-    .right(px(-8.0))
-    .w(px(4.0))
 }
 
 pub fn lane(width: Pixels) -> Div {

@@ -13,6 +13,7 @@ use crate::figures;
 use crate::found_line::{Place, light};
 use crate::icons::{Icon, icon};
 use crate::row::{Mark, RowState};
+use crate::scrollbar::Scrollbar;
 use crate::session::{Session, Stage};
 use crate::shell::{CleanRequested, CursorDown, CursorUp, ToggleRow};
 use crate::ui::{self, Button, Segment, Tone};
@@ -380,11 +381,14 @@ impl Render for ProjectsView {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(ui::scroll_thumb(&self.scroll))
                     .child(
                         uniform_list("project-rows", count, cx.processor(Self::render_rows))
                             .track_scroll(&self.scroll)
                             .size_full(),
+                    )
+                    .child(
+                        Scrollbar::new("projects-bar", &self.scroll.0.borrow().base_handle)
+                            .outset(px(12.0)),
                     ),
             ),
         )

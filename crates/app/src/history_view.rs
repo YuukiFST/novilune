@@ -1,8 +1,8 @@
 //! What was freed so far.
 
 use gpui::{
-    AnimationExt, Context, Entity, SpringAnimation, Window, accesskit::Role, div, prelude::*, px,
-    relative,
+    AnimationExt, Context, Entity, ScrollHandle, SpringAnimation, Window, accesskit::Role, div,
+    prelude::*, px, relative,
 };
 use novilune_core::format;
 use novilune_core::model::Language;
@@ -10,17 +10,19 @@ use novilune_core::store::Run;
 
 use crate::found_line::group_name;
 use crate::projects_view::days_ago;
+use crate::scrollbar::Scrollbar;
 use crate::session::{Session, share, unix_now};
 use crate::{theme, ui};
 
 pub struct HistoryView {
     session: Entity<Session>,
+    scroll: ScrollHandle,
 }
 
 impl HistoryView {
     pub fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
-        Self { session }
+        Self { session, scroll: ScrollHandle::new() }
     }
 }
 
@@ -85,13 +87,20 @@ impl Render for HistoryView {
             .collect();
         page.child(ui::page_title(title, detail)).child(
             div()
-                .id("runs")
-                .role(Role::List)
-                .aria_label(title)
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .children(rows),
+                .child(
+                    div()
+                        .id("runs")
+                        .role(Role::List)
+                        .aria_label(title)
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .children(rows),
+                )
+                .child(Scrollbar::new("runs-bar", &self.scroll).outset(px(12.0))),
         )
     }
 }

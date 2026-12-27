@@ -9,7 +9,7 @@ use crate::win;
 pub(crate) struct Processes(Vec<(u32, String)>);
 
 /// `(key prefix, process names, name shown to the user)`. App caches are not
-/// here: their locked files are skipped. A toolchain that loses half of its
+/// here: they can go while the app is open, and only start unselected. A toolchain that loses half of its
 /// cache in the middle of a build fails in confusing ways.
 const TOOLCHAINS: &[(&str, &[&str], &str)] = &[
     ("dev/cargo", &["cargo", "rustc"], "Cargo"),
@@ -50,7 +50,7 @@ impl Processes {
         Self(win::processes().into_iter().map(|(pid, name)| (pid, lowercase_stem(name))).collect())
     }
 
-    fn is_running(&self, name: &str) -> bool {
+    pub(crate) fn is_running(&self, name: &str) -> bool {
         self.0.iter().any(|(_, running)| running == name)
     }
 

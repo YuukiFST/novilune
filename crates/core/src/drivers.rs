@@ -3,9 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
+use rayon::prelude::*;
+
 use crate::paths::SystemPaths;
 use crate::tools::system_command;
 use crate::walk;
+
+/// Packages that add to the driver of a device. No device is of this class.
+const EXTENSION_CLASS: &str = "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}";
 
 pub(crate) struct SupersededDriver {
     /// Published name, e.g. `oem12.inf`.
@@ -30,12 +35,13 @@ struct Candidate {
 /// and class with a higher version, and installed on no device at all.
 pub(crate) fn superseded(paths: &SystemPaths) -> Vec<SupersededDriver> {
     // XML because the text output is translated on non-English Windows.
-    let Some(devices) = pnputil(paths, &["/enum-devices", "/drivers", "/format", "xml"]) else {
+    let packages = pnputil(paths, &["/enum-drivers", "/format", "xml"]);
+    let Some(devices) = devices_with_drivers(paths, packages.as_deref()) else {
         return Vec::new();
     };
     let mut in_use: BTreeSet<String> = BTreeSet::new();
     let mut replaced: BTreeMap<String, SupersededDriver> = BTreeMap::new();
-    for device in elements(&devices, "Device") {
+    for device in devices.iter().flat_map(|devices| elements(devices, "Device")) {
         let (own, matching) = device.split_once("<MatchingDrivers>").unwrap_or((device, ""));
         let candidates: Vec<Candidate> =
             elements(matching, "DriverName").filter_map(parse_candidate).collect();
@@ -78,7 +84,7 @@ pub(crate) fn superseded(paths: &SystemPaths) -> Vec<SupersededDriver> {
     if replaced.is_empty() {
         return Vec::new();
     }
-    let originals = original_names(paths);
+    let originals = packages.as_deref().map(original_names).unwrap_or_default();
     replaced
         .into_values()
         .map(|mut driver| {
@@ -87,6 +93,38 @@ pub(crate) fn superseded(paths: &SystemPaths) -> Vec<SupersededDriver> {
             driver
         })
         .collect()
+}
+
+/// Devices with the drivers that fit them, which Windows ranks one device at a
+/// time. The class of a device is that of its driver, so only classes where a
+/// provider has packages of different versions can hold a replaced one.
+fn devices_with_drivers(paths: &SystemPaths, packages: Option<&str>) -> Option<Vec<String>> {
+    let of_class = |class: &String| {
+        pnputil(paths, &["/enum-devices", "/class", class, "/drivers", "/format", "xml"])
+    };
+    let some = packages.and_then(|packages| {
+        classes_with_versions(packages).par_iter().map(of_class).collect::<Option<Vec<_>>>()
+    });
+    some.or_else(|| Some(vec![pnputil(paths, &["/enum-devices", "/drivers", "/format", "xml"])?]))
+}
+
+fn classes_with_versions(packages: &str) -> Vec<String> {
+    let mut versions: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for package in elements(packages, "Driver") {
+        let (Some(class), Some(provider)) =
+            (text(package, "ClassGuid"), text(package, "ProviderName"))
+        else {
+            continue;
+        };
+        let version = text(package, "DriverVersion").unwrap_or_default();
+        versions.entry((class, provider)).or_default().insert(version);
+    }
+    let has_several = versions.into_iter().filter(|(_, versions)| versions.len() > 1);
+    let classes: BTreeSet<String> = has_several
+        .map(|((class, _), _)| class)
+        .filter(|class| !class.eq_ignore_ascii_case(EXTENSION_CLASS))
+        .collect();
+    classes.into_iter().collect()
 }
 
 /// Folder of the package in the driver store, found by comparing its INF.
@@ -104,11 +142,8 @@ pub(crate) fn package_folder(paths: &SystemPaths, inf: &str) -> Option<PathBuf> 
     })
 }
 
-fn original_names(paths: &SystemPaths) -> HashMap<String, String> {
-    let Some(drivers) = pnputil(paths, &["/enum-drivers", "/format", "xml"]) else {
-        return HashMap::new();
-    };
-    elements(&drivers, "Driver")
+fn original_names(packages: &str) -> HashMap<String, String> {
+    elements(packages, "Driver")
         .filter_map(|driver| {
             let inf = attribute(driver, "DriverName")?;
             Some((inf.to_lowercase(), text(driver, "OriginalName")?))

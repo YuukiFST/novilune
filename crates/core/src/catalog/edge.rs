@@ -36,26 +36,31 @@ fn removable_folders(machine: &Machine) -> Vec<PathBuf> {
     let Some(oldest_registered) = registered.first() else {
         return Vec::new();
     };
-    let running = match machine.processes.loaded_files(PROCESSES) {
+    let bases: BTreeSet<&PathBuf> =
+        BTreeSet::from([&machine.paths.program_files_x86, &machine.paths.program_files]);
+    let old: Vec<(PathBuf, Version)> = bases
+        .into_iter()
+        .flat_map(|base| PRODUCTS.iter().map(move |product| base.join("Microsoft").join(product)))
+        .flat_map(|product| walk::subfolders(&product))
+        .filter_map(|folder| {
+            let version = product_version(&file_name(&folder))?;
+            let is_old = version < *oldest_registered && !registered.contains(&version);
+            is_old.then_some((folder, version))
+        })
+        .collect();
+    // Listing what every process of Edge has loaded takes longer than all of
+    // the above, and usually there is nothing to compare it with.
+    if old.is_empty() {
+        return Vec::new();
+    }
+    let running: BTreeSet<Version> = match machine.processes.loaded_files(PROCESSES) {
         Some(files) => files.iter().filter_map(|file| version_in(file)).collect(),
         // Some copy of Edge hides its version, so any of them may be in use.
         None if machine.is_elevated => return Vec::new(),
         None => BTreeSet::new(),
     };
-    let bases: BTreeSet<&PathBuf> =
-        BTreeSet::from([&machine.paths.program_files_x86, &machine.paths.program_files]);
-    bases
-        .into_iter()
-        .flat_map(|base| PRODUCTS.iter().map(move |product| base.join("Microsoft").join(product)))
-        .flat_map(|product| walk::subfolders(&product))
-        .filter(|folder| {
-            product_version(&file_name(folder)).is_some_and(|version| {
-                version < *oldest_registered
-                    && !registered.contains(&version)
-                    && !running.contains(&version)
-            })
-        })
-        .collect()
+    let unused = old.into_iter().filter(|(_, version)| !running.contains(version));
+    unused.map(|(folder, _)| folder).collect()
 }
 
 fn product_version(text: &str) -> Option<Version> {

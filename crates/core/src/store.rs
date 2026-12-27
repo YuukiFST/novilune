@@ -54,9 +54,14 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Whether `item` starts selected: the user's last choice, or else the
-    /// recommendation. A permanent or kept item never does.
+    /// Whether `item` starts selected. Nothing of an app that is open does.
     pub fn selects(&self, item: &Item) -> bool {
+        self.wants(item) && !item.in_use
+    }
+
+    /// The user's last choice, or else the recommendation. Never a permanent or
+    /// kept item.
+    pub fn wants(&self, item: &Item) -> bool {
         if item.cost == Cost::Permanent
             || self.kept.contains(&item.key)
             || self.opted_out.contains(&item.key)

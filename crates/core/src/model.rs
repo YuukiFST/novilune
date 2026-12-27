@@ -186,6 +186,9 @@ pub struct Item {
     pub cost: Cost,
     pub action: Action,
     pub blocker: Option<Blocker>,
+    /// The app these files belong to is open. It can still be cleaned: what is
+    /// locked stays.
+    pub in_use: bool,
     /// Selected when the user has not said otherwise. Always false in `Deep`.
     pub recommended: bool,
     /// Present only in `Group::Projects`.

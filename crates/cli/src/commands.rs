@@ -54,15 +54,17 @@ impl Session {
             named(items, &filter.only)?
         };
         let measured = self.measure(chosen);
+        // Items named one by one are refused aloud, and cleaned even while their
+        // app is open; the rest are left for later.
+        let is_ready =
+            |item: &Item| !filter.only.is_empty() || (item.blocker.is_none() && !item.in_use);
         if !is_confirmed {
-            self.report.preview(&measured)?;
+            self.report.preview(&measured, is_ready)?;
             return Ok(ExitCode::from(NOT_CONFIRMED));
         }
 
-        // Items named one by one are refused aloud; the rest are left for later.
-        let (ready, blocked): (Vec<Measured>, Vec<Measured>) = measured
-            .into_iter()
-            .partition(|measured| measured.item.blocker.is_none() || !filter.only.is_empty());
+        let (ready, blocked): (Vec<Measured>, Vec<Measured>) =
+            measured.into_iter().partition(|measured| is_ready(&measured.item));
         let removals = self.remove(ready);
         // First, because the history may fail to save and the files are gone.
         self.report.removed(&removals, &blocked)?;
@@ -70,8 +72,9 @@ impl Session {
         if removals.iter().any(|removal| removal.error.is_some()) {
             return Ok(ExitCode::FAILURE);
         }
-        let is_running =
-            |measured: &Measured| matches!(measured.item.blocker, Some(Blocker::Running(_)));
+        let is_running = |measured: &Measured| {
+            measured.item.in_use || matches!(measured.item.blocker, Some(Blocker::Running(_)))
+        };
         let total = total(&removals);
         let has_in_use = total.skipped > 0 || blocked.iter().any(is_running);
         if has_in_use && total.files == 0 && total.bytes == 0 {
@@ -97,7 +100,7 @@ impl Session {
 
     fn is_chosen(&self, item: &Item, filter: &Filter) -> bool {
         let is_in_group = filter.groups.is_empty() || filter.groups.contains(&item.group);
-        let is_offered = self.settings.selects(item)
+        let is_offered = self.settings.wants(item)
             || (filter.everything
                 && item.group != Group::Deep
                 && item.cost != Cost::Permanent

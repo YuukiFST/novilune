@@ -61,13 +61,19 @@ struct Air {
     across: Vec<f32>,
     down: Vec<f32>,
     halo: Vec<f32>,
+    /// Half a level of noise hides the banding of the dark gradients.
+    dither: Vec<f32>,
+}
+
+/// What each pixel of sky adds during an eclipse. Takes longer to compute than
+/// the rest of the sky and as much memory, so it only exists around one.
+pub struct Corona {
+    frame: Frame,
     /// One arrangement of the streamers and the way to the other; the shimmer
     /// blends between them.
     streamers: Vec<f32>,
     shimmer: Vec<f32>,
     flare: Vec<f32>,
-    /// Half a level of noise hides the banding of the dark gradients.
-    dither: Vec<f32>,
 }
 
 /// `Air` at one pixel.
@@ -76,6 +82,11 @@ struct Breath {
     across: f32,
     down: f32,
     halo: f32,
+}
+
+/// `Corona` at one pixel.
+#[derive(Clone, Copy)]
+struct Plasma {
     streamers: f32,
     shimmer: f32,
     flare: f32,
@@ -118,6 +129,7 @@ pub struct Sky {
     frame: Frame,
     moon: Moon,
     air: Air,
+    corona: Option<Corona>,
     chords: Vec<Chord>,
     stars: Vec<Star>,
     /// What the disc was last lit with, while nothing lies over it.
@@ -130,6 +142,7 @@ impl Sky {
             frame,
             moon: Moon::new(frame.radius * 2),
             air: Air::new(frame),
+            corona: None,
             chords: (0..frame.height).map(|y| chord(frame, y)).collect(),
             stars: scatter_stars(frame),
             shown: None,
@@ -138,6 +151,15 @@ impl Sky {
 
     pub fn frame(&self) -> Frame {
         self.frame
+    }
+
+    /// `None` once the eclipse is over. One made for another frame is ignored.
+    pub fn set_corona(&mut self, corona: Option<Corona>) {
+        self.corona = corona.filter(|corona| corona.frame == self.frame);
+    }
+
+    pub fn has_corona(&self) -> bool {
+        self.corona.is_some()
     }
 
     /// Opaque BGRA8 rows over `background`. `out` keeps the last ones: the disc
@@ -170,8 +192,12 @@ impl Sky {
             self.paint_air(y, 0..filled.start, &glow, sunlight, background, row);
             self.paint_air(y, filled.end..width, &glow, sunlight, background, row);
             for x in (touched.start..filled.start).chain(filled.end..touched.end) {
-                let glow = glow.through(self.air.at(y * width + x));
-                let sky = [0, 1, 2].map(|c| background[c] + glow * sunlight[c]);
+                let index = y * width + x;
+                let mut light = glow.through(self.air.at(index));
+                if let Some(corona) = &self.corona {
+                    light = glow.eclipsed(light, corona.at(index));
+                }
+                let sky = [0, 1, 2].map(|c| background[c] + light * sunlight[c]);
                 self.paint_disc(x..x + 1, y, &day, background, Some(sky), row);
             }
             if stale {
@@ -198,18 +224,22 @@ impl Sky {
         let span = y * self.frame.width + columns.start..y * self.frame.width + columns.end;
         let air = &self.air;
         let (across, down) = (&air.across[span.clone()], &air.down[span.clone()]);
-        let (halo, streamers) = (&air.halo[span.clone()], &air.streamers[span.clone()]);
-        let (shimmer, flare) = (&air.shimmer[span.clone()], &air.flare[span.clone()]);
-        let dither = &air.dither[span];
+        let (halo, dither) = (&air.halo[span.clone()], &air.dither[span.clone()]);
+        let moonlight =
+            |i: usize| glow.through(Breath { across: across[i], down: down[i], halo: halo[i] });
+        let Some(corona) = &self.corona else {
+            for (i, pixel) in row.iter_mut().enumerate() {
+                let light = moonlight(i);
+                let color = [0, 1, 2].map(|c| background[c] + light * sunlight[c]);
+                *pixel = bgra(color, dither[i]);
+            }
+            return;
+        };
+        let (streamers, shimmer) = (&corona.streamers[span.clone()], &corona.shimmer[span.clone()]);
+        let flare = &corona.flare[span];
         for (i, pixel) in row.iter_mut().enumerate() {
-            let light = glow.through(Breath {
-                across: across[i],
-                down: down[i],
-                halo: halo[i],
-                streamers: streamers[i],
-                shimmer: shimmer[i],
-                flare: flare[i],
-            });
+            let plasma = Plasma { streamers: streamers[i], shimmer: shimmer[i], flare: flare[i] };
+            let light = glow.eclipsed(moonlight(i), plasma);
             let color = [0, 1, 2].map(|c| background[c] + light * sunlight[c]);
             *pixel = bgra(color, dither[i]);
         }
@@ -309,9 +339,15 @@ impl Glow {
         let facing = (towards * 0.5 + 0.5).powi(2);
         let side = facing + (1.0 - facing) * self.light[2].max(0.0);
         self.moon * side * air.halo
-            + self.corona * air.streamers
-            + self.shimmer * air.shimmer
-            + self.diamond * air.flare
+    }
+
+    /// `light` with what an eclipse adds to it.
+    #[inline(always)]
+    fn eclipsed(&self, light: f32, plasma: Plasma) -> f32 {
+        light
+            + self.corona * plasma.streamers
+            + self.shimmer * plasma.shimmer
+            + self.diamond * plasma.flare
     }
 }
 
@@ -326,18 +362,31 @@ impl Air {
             across: list(|air| air.across),
             down: list(|air| air.down),
             halo: list(|air| air.halo),
-            streamers: list(|air| air.streamers),
-            shimmer: list(|air| air.shimmer),
-            flare: list(|air| air.flare),
             dither: (0..size).map(|i| noise(i) - 0.5).collect(),
         }
     }
 
     fn at(&self, index: usize) -> Breath {
-        Breath {
-            across: self.across[index],
-            down: self.down[index],
-            halo: self.halo[index],
+        Breath { across: self.across[index], down: self.down[index], halo: self.halo[index] }
+    }
+}
+
+impl Corona {
+    pub fn new(frame: Frame) -> Self {
+        let size = frame.width * frame.height;
+        let plasma: Vec<Plasma> =
+            (0..size).into_par_iter().map(|index| plasma_at(frame, index)).collect();
+        let list = |of: fn(&Plasma) -> f32| plasma.iter().map(of).collect();
+        Self {
+            frame,
+            streamers: list(|plasma| plasma.streamers),
+            shimmer: list(|plasma| plasma.shimmer),
+            flare: list(|plasma| plasma.flare),
+        }
+    }
+
+    fn at(&self, index: usize) -> Plasma {
+        Plasma {
             streamers: self.streamers[index],
             shimmer: self.shimmer[index],
             flare: self.flare[index],
@@ -392,23 +441,30 @@ fn fade_at(frame: Frame, x: usize, y: usize) -> f32 {
     across * smoothstep(0.0, frame.radius as f32 * 0.9, (frame.height - y) as f32)
 }
 
-fn breath_at(frame: Frame, index: usize) -> Breath {
+/// Direction and distance of a pixel from the center, and how much the edges
+/// of the texture leave of its light.
+fn place_of(frame: Frame, index: usize) -> ([f32; 2], f32, f32) {
     let (px, py) = (index % frame.width, index / frame.width);
     let [x, y] = position(frame, px, py);
     let distance = (x * x + y * y).sqrt();
     let direction = [x / distance.max(1e-3), y / distance.max(1e-3)];
-    let fade = fade_at(frame, px, py);
+    (direction, distance, fade_at(frame, px, py))
+}
 
+fn breath_at(frame: Frame, index: usize) -> Breath {
+    let (direction, distance, fade) = place_of(frame, index);
     let away = (distance - 1.0).max(0.0);
     let halo = (-away * 5.5).exp() * 0.75 + (-away * 1.7).exp() * 0.25;
+    Breath { across: direction[0], down: direction[1], halo: fade * halo }
+}
+
+fn plasma_at(frame: Frame, index: usize) -> Plasma {
+    let (direction, distance, fade) = place_of(frame, index);
     let streamers = match distance < 0.97 || fade == 0.0 {
         true => [0.0; 2],
         false => [streamer(direction, distance, 0.0), streamer(direction, distance, 9.0)],
     };
-    Breath {
-        across: direction[0],
-        down: direction[1],
-        halo: fade * halo,
+    Plasma {
         streamers: fade * streamers[0],
         shimmer: fade * (streamers[1] - streamers[0]),
         flare: fade * diamond_light(direction, distance),

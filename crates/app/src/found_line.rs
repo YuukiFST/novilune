@@ -133,7 +133,7 @@ pub fn item_line(
     let name: SharedString = row.item.name.get(language).to_string().into();
     let about: SharedString = match &row.state {
         RowState::Failed(error) => error.get(language).to_owned(),
-        _ => blocker_text(row, session).unwrap_or_else(|| row.item.about.get(language).to_owned()),
+        _ => note(row, session).unwrap_or_else(|| row.item.about.get(language).to_owned()),
     }
     .into();
     let hint = match &row.state {
@@ -228,7 +228,7 @@ pub fn toggled(row: &Row) -> Toggled {
 /// What a screen reader says for the row: name, size, and what is special.
 fn spoken(row: &Row, name: &str, session: &Session) -> String {
     let size = format::size(row.bytes(), session.language());
-    let note = blocker_text(row, session).unwrap_or_else(|| status(row, session).0);
+    let note = note(row, session).unwrap_or_else(|| status(row, session).0);
     match note.is_empty() {
         true => format!("{name}, {size}"),
         false => format!("{name}, {size}, {note}"),
@@ -341,7 +341,13 @@ fn places(item: &Item) -> Vec<SharedString> {
     lines
 }
 
-fn blocker_text(row: &Row, session: &Session) -> Option<String> {
+/// Why the row is not ticked, when that was not the user's choice.
+fn note(row: &Row, session: &Session) -> Option<String> {
+    if row.item.in_use && row.selectable() {
+        let text = session
+            .tr("Open now. Close it to clean everything", "Aberto agora. Feche para limpar tudo");
+        return Some(text.to_owned());
+    }
     let process = match row.item.blocker.as_ref()? {
         Blocker::NeedsAdmin => {
             return Some(session.tr("Needs administrator", "Precisa de administrador").to_string());

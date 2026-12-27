@@ -95,8 +95,15 @@ impl Report {
         Ok(())
     }
 
-    pub fn preview(&self, items: &[Measured]) -> anyhow::Result<()> {
-        let ready = items.iter().filter(|measured| measured.item.blocker.is_none());
+    /// `is_ready` tells the items that `--yes` would remove or refuse aloud.
+    pub fn preview(
+        &self,
+        items: &[Measured],
+        is_ready: impl Fn(&Item) -> bool,
+    ) -> anyhow::Result<()> {
+        let ready = items
+            .iter()
+            .filter(|measured| is_ready(&measured.item) && measured.item.blocker.is_none());
         let total = total_bytes(ready);
         if self.is_json {
             return self.json(&json!({
@@ -165,7 +172,7 @@ impl Report {
                 "{:>SIZE_WIDTH$}  {}{}",
                 "-",
                 self.name(&measured.item),
-                self.blocker(&measured.item)
+                self.note(&measured.item)
             );
         }
         out!(
@@ -206,7 +213,7 @@ impl Report {
                     mark(row),
                     self.name(&row.item),
                     row.item.key.0,
-                    self.blocker(&row.item)
+                    self.note(&row.item)
                 );
             }
         }
@@ -225,10 +232,13 @@ impl Report {
         format!("{name} ({}{idle})", artifact.ecosystem)
     }
 
-    fn blocker(&self, item: &Item) -> String {
-        item.blocker.as_ref().map_or_else(String::new, |blocker| {
-            format!("  ({})", blocker_text(blocker, self.language))
-        })
+    /// Why the item is not cleaned by default right now.
+    fn note(&self, item: &Item) -> String {
+        match &item.blocker {
+            Some(blocker) => format!("  ({})", blocker_text(blocker, self.language)),
+            None if item.in_use => format!("  ({})", self.text("open now", "aberto agora")),
+            None => String::new(),
+        }
     }
 
     fn item_json(&self, measured: &Measured) -> Value {
@@ -246,6 +256,7 @@ impl Report {
                 Blocker::RestartPending => json!({ "kind": "restart-pending" }),
                 Blocker::Running(name) => json!({ "kind": "running", "name": name }),
             }),
+            "in_use": item.in_use,
             "bytes": measured.tally.map(|tally| tally.bytes),
             "files": measured.tally.map(|tally| tally.files),
             "skipped": measured.tally.map(|tally| tally.skipped),

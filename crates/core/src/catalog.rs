@@ -9,15 +9,18 @@ mod versions;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use rayon::prelude::*;
 
 use crate::elevation::{is_elevated, sandbox_is_elevated};
+use crate::guard::Guard;
 use crate::model::{
     Action, Blocker, Cancel, Cost, Group, Item, ItemKey, Measured, NamePattern, Sweep, Text, Tool,
 };
-use crate::paths::{SystemPaths, verbatim};
+use crate::paths::{SystemPaths, fold, is_below, verbatim};
 use crate::processes::Processes;
 use crate::store::Settings;
 use crate::{pool, projects, scan, walk};
@@ -47,33 +50,55 @@ pub fn discover(
     })
 }
 
-/// Finds and sizes everything, calling `on_measured` as each item is known. The
-/// fixed places come first: walking the disks for projects can take minutes.
+/// Finds and sizes everything, calling `on_measured` as each item is known.
+/// Nothing waits for a slower search than its own: walking the disks for
+/// projects can take minutes, and looking for apps reads all of AppData.
 pub fn scan(
     paths: &SystemPaths,
     settings: &Settings,
     cancel: &Cancel,
     on_measured: &(dyn Fn(Measured) + Sync),
 ) {
-    let machine = Machine::new(paths, settings, cancel);
-    let (projects, places) = std::thread::scope(|scope| {
-        let projects = scope.spawn(|| pool::run_aside(|| items_of(Group::Projects, &machine)));
-        // Windows takes half a second to list them, and they share no folder
-        // with any other item.
-        scope.spawn(|| scan::measure(paths, deep::old_drivers(&machine), cancel, on_measured));
-        let places = pool::run(|| fixed_places(&machine));
-        scan::measure(paths, places.clone(), cancel, on_measured);
-        (projects.join(), places)
+    let machine = &Machine::new(paths, settings, cancel);
+    let guard = &LazyLock::new(|| Guard::new(paths));
+    let measure = |items: &[Item], is_wanted: &(dyn Fn(&Item) -> bool + Sync)| {
+        scan::measure_among(paths, guard, items, is_wanted, cancel, on_measured);
+    };
+    std::thread::scope(|scope| {
+        let (tell_places, places) = channel::<Vec<Item>>();
+        scope.spawn(move || {
+            let projects = pool::run_aside(|| items_of(Group::Projects, machine));
+            let Ok(mut items) = places.recv() else { return };
+            items.extend(projects);
+            measure(&items, &|item| item.group == Group::Projects);
+        });
+        // They share no folder with any other item.
+        scope.spawn(move || measure(&deep::old_drivers(machine), &|_| true));
+        let apps = scope.spawn(move || pool::run(|| items_of(Group::Apps, machine)));
+
+        let fixed = [Group::System, Group::Dev, Group::Deep].into_par_iter();
+        let mut items: Vec<Item> =
+            pool::run(|| fixed.flat_map_iter(|group| items_of(group, machine)).collect());
+        let early = items.clone();
+        scope.spawn(move || measure(&early, &|item| is_apart_from_apps(paths, item)));
+
+        items.extend(apps.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        items.sort_by_key(|item| PRECEDENCE.iter().position(|group| *group == item.group));
+        tell_places.send(items.clone()).ok();
+        measure(&items, &|item| !is_apart_from_apps(paths, item));
     });
-    let projects = projects.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    scan::measure_beside(paths, places, projects, cancel, on_measured);
 }
 
-/// Everything but projects and drivers, whose places are known without walking
-/// the disks or asking Windows.
-fn fixed_places(machine: &Machine) -> Vec<Item> {
-    let fixed = PRECEDENCE.into_par_iter().filter(|group| *group != Group::Projects);
-    fixed.flat_map_iter(|group| items_of(group, machine)).collect()
+/// Whether no app cache, all of which are in AppData, can overlap `item`.
+fn is_apart_from_apps(paths: &SystemPaths, item: &Item) -> bool {
+    let app_data = [fold(&paths.roaming), fold(&paths.local)];
+    item.group != Group::Apps
+        && item.sweeps().iter().all(|sweep| {
+            let path = fold(sweep.path());
+            app_data
+                .iter()
+                .all(|base| path != *base && !is_below(&path, base) && !is_below(base, &path))
+        })
 }
 
 fn items_of(group: Group, machine: &Machine) -> Vec<Item> {
@@ -127,6 +152,7 @@ struct Draft {
     about: Text,
     cost: Cost,
     is_recommended: bool,
+    is_in_use: bool,
     needs_admin: bool,
     needs_restart: bool,
     sweeps: Vec<Sweep>,
@@ -142,6 +168,7 @@ impl Draft {
             about,
             cost: Cost::None,
             is_recommended: group != Group::Deep,
+            is_in_use: false,
             needs_admin: false,
             needs_restart: false,
             sweeps: Vec::new(),
@@ -156,6 +183,11 @@ impl Draft {
 
     fn not_recommended(mut self) -> Self {
         self.is_recommended = false;
+        self
+    }
+
+    fn in_use(mut self, is_in_use: bool) -> Self {
+        self.is_in_use = is_in_use;
         self
     }
 
@@ -227,6 +259,7 @@ impl Draft {
             cost: self.cost,
             action,
             blocker,
+            in_use: self.is_in_use,
             recommended: self.is_recommended,
             artifact: None,
         })

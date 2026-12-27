@@ -15,7 +15,7 @@ use windows::Wdk::Storage::FileSystem::{
 };
 use windows::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-    HANDLE, STATUS_BUFFER_OVERFLOW, WIN32_ERROR,
+    ERROR_SHARING_VIOLATION, HANDLE, STATUS_BUFFER_OVERFLOW, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO,
@@ -137,6 +137,13 @@ impl Opened {
                 Ok((identity.links, identity.file_id))
             }
         }
+    }
+
+    /// Whether some program keeps the file at `path` open in a way that stops
+    /// its removal.
+    pub(crate) fn is_locked(path: &Path) -> bool {
+        let error = Self::open(path, Purpose::RemoveLeaf).err();
+        error.and_then(|error| error.raw_os_error()) == Some(ERROR_SHARING_VIOLATION.0 as i32)
     }
 
     /// Calls `on_entry` for everything in this folder.

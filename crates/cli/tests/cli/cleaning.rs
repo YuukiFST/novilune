@@ -135,6 +135,33 @@ fn files_in_use_are_skipped_and_the_rest_goes() {
     assert!(!sandbox.has(&format!("{LOCAL}/npm-cache/_cacache/idle")));
 }
 
+/// "If I am using Brave, Brave must not come ticked."
+#[test]
+fn an_app_that_is_open_is_not_selected() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ_WRITE: u32 = 3;
+    let sandbox = Sandbox::new();
+    discord(&sandbox);
+    let brave = format!("{LOCAL}/BraveSoftware/Brave-Browser/User Data");
+    sandbox.file(&format!("{brave}/Local State"), 1);
+    for file in ["Preferences", "Cache/Cache_Data/f_000001"] {
+        sandbox.file(&format!("{brave}/Default/{file}"), 1);
+    }
+    // A browser that is running holds this file like this.
+    let lock = sandbox.file(&format!("{brave}/Default/Local Storage/leveldb/LOCK"), 1);
+    let running =
+        fs::OpenOptions::new().write(true).share_mode(SHARE_READ_WRITE).open(&lock).unwrap();
+    let cache = format!("{brave}/Default/Cache");
+
+    sandbox.clean(&["--all"]);
+    assert!(sandbox.has(&cache));
+    assert!(!sandbox.has(&format!("{ROAMING}/discord/Cache")));
+
+    drop(running);
+    sandbox.clean(&[]);
+    assert!(!sandbox.has(&cache));
+}
+
 #[test]
 fn recent_temp_files_stay() {
     let sandbox = Sandbox::new();

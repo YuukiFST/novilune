@@ -16,28 +16,27 @@ pub fn measure(
     cancel: &Cancel,
     on_measured: &(dyn Fn(Measured) + Sync),
 ) {
-    measure_beside(paths, Vec::new(), items, cancel, on_measured);
+    measure_among(paths, &Guard::new(paths), &items, &|_| true, cancel, on_measured);
 }
 
-/// Like [`measure`], leaving out what the items in `known` already cover.
-pub(crate) fn measure_beside(
+/// Like [`measure`], only for the items that `is_wanted` picks. The others
+/// still count when folders overlap.
+pub(crate) fn measure_among(
     paths: &SystemPaths,
-    known: Vec<Item>,
-    items: Vec<Item>,
+    guard: &Guard,
+    items: &[Item],
+    is_wanted: &(dyn Fn(&Item) -> bool + Sync),
     cancel: &Cancel,
     on_measured: &(dyn Fn(Measured) + Sync),
 ) {
-    let guard = Guard::new(paths);
-    let skipped = known.len();
-    let all: Vec<Item> = known.into_iter().chain(items).collect();
-    let plans = without_overlap(&all);
+    let plans = without_overlap(items);
     pool::run(|| {
-        all.into_par_iter().zip(plans).skip(skipped).for_each(|(item, plan)| {
-            if cancel.is_cancelled() {
+        items.par_iter().zip(plans).for_each(|(item, plan)| {
+            if !is_wanted(item) || cancel.is_cancelled() {
                 return;
             }
             let estimate = match &item.action {
-                Action::Sweep(_) => estimate_sweeps(&guard, &item, &plan, cancel),
+                Action::Sweep(_) => estimate_sweeps(guard, item, &plan, cancel),
                 Action::Run(tool) => tools::estimate(paths, tool, cancel),
             };
             let tally = match estimate {
@@ -46,20 +45,21 @@ pub(crate) fn measure_beside(
                 Estimate::Unknown => None,
                 Estimate::Known(tally) => Some(tally),
             };
-            on_measured(Measured { item, tally });
+            on_measured(Measured { item: item.clone(), tally });
         });
     });
 }
 
 fn estimate_sweeps(guard: &Guard, item: &Item, plan: &[PlannedSweep], cancel: &Cancel) -> Estimate {
-    let mut total = Tally::default();
-    for planned in plan {
-        // A refused place is not going to be cleaned, so it has no size to show.
-        match sweep::run(guard, planned, cancel, Mode::Measure) {
-            Ok(tally) => total += tally,
-            Err(_) => total.skipped += 1,
-        }
-    }
+    // A refused place is not going to be cleaned, so it has no size to show.
+    let refused = Tally { skipped: 1, ..Tally::default() };
+    let sizes = plan
+        .par_iter()
+        .map(|planned| sweep::run(guard, planned, cancel, Mode::Measure).unwrap_or(refused));
+    let total = sizes.reduce(Tally::default, |mut left, right| {
+        left += right;
+        left
+    });
     if total.files > 0 {
         return Estimate::Known(total);
     }

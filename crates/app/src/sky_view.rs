@@ -10,7 +10,7 @@ use gpui::{
     SpringConfig, SpringState, Window, canvas, div, point, prelude::*, px, size,
 };
 
-use crate::sky::{Frame, Look, Mote, Sky, sun_direction};
+use crate::sky::{Corona, Frame, Look, Mote, Sky, sun_direction};
 use crate::theme;
 
 /// Height the clean page needs besides the moon, title bar included.
@@ -82,6 +82,8 @@ pub struct SkyView {
     scene: Scene,
     sky: Option<Sky>,
     wanted: Option<Frame>,
+    /// One sky or corona at a time: resizing the window asks for many.
+    is_building: bool,
     texture: Option<(DynamicTexture, Frame)>,
     pixels: Vec<u8>,
     /// Frame of `pixels`, once painted.
@@ -112,6 +114,7 @@ impl SkyView {
             scene: Scene::Orbit,
             sky: None,
             wanted: None,
+            is_building: false,
             texture: None,
             pixels: Vec::new(),
             painted: None,
@@ -178,20 +181,39 @@ impl SkyView {
         px((frame.center_y + frame.radius) as f32 / window.scale_factor()) - theme::TITLEBAR_HEIGHT
     }
 
-    fn prepare(&mut self, frame: Frame, cx: &mut Context<Self>) {
-        self.wanted = Some(frame);
-        let sky = cx.background_executor().spawn(async move { Sky::new(frame) });
+    /// Starts what `wanted` and the scene still lack, off the main thread.
+    fn prepare(&mut self, cx: &mut Context<Self>) {
+        let Some(frame) = self.wanted.filter(|_| !self.is_building) else { return };
+        let sky = self.sky.as_ref().filter(|sky| sky.frame() == frame);
+        let needs_sky = sky.is_none();
+        let needs_corona = self.eclipse_age.is_some() && !sky.is_some_and(|sky| sky.has_corona());
+        if !needs_sky && !needs_corona {
+            return;
+        }
+        self.is_building = true;
+        let built = cx.background_executor().spawn(async move {
+            let sky = needs_sky.then(|| Sky::new(frame));
+            (sky, needs_corona.then(|| Corona::new(frame)))
+        });
         cx.spawn(async move |this, cx| {
-            let sky = sky.await;
+            let (sky, corona) = built.await;
             this.update(cx, |this, cx| {
-                if this.wanted == Some(sky.frame()) {
-                    this.sky = Some(sky);
-                    cx.notify();
+                this.is_building = false;
+                if this.wanted == Some(frame) {
+                    this.sky = sky.or(this.sky.take());
+                    if let Some(sky) = this.sky.as_mut().filter(|_| this.eclipse_age.is_some()) {
+                        sky.set_corona(corona);
+                    }
                 }
+                cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn has_corona(&self) -> bool {
+        self.sky.as_ref().is_some_and(Sky::has_corona)
     }
 
     fn touch(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
@@ -237,8 +259,13 @@ impl SkyView {
             Scene::Eclipse => 1.0,
         };
         moving |= self.stars.step(SLOW_SPRING, stars, elapsed);
+        let has_corona = self.has_corona();
         if let Some(age) = &mut self.eclipse_age {
             *age += elapsed;
+            // Nothing of it shows before zero, so there it waits.
+            if !has_corona {
+                *age = age.min(0.0);
+            }
             moving |= *age < SHIMMER;
         }
         if moving && !still {
@@ -344,7 +371,11 @@ impl SkyView {
 
         let look = self.look();
         let motes: Vec<Mote> = self.grains.iter().map(|grain| grain.mote).collect();
+        let is_eclipse = self.eclipse_age.is_some();
         let Some(sky) = &mut self.sky else { return };
+        if !is_eclipse {
+            sky.set_corona(None);
+        }
         let night = [theme::BACKGROUND.r, theme::BACKGROUND.g, theme::BACKGROUND.b];
         sky.paint(&look, &motes, night, &mut self.pixels);
         self.painted = Some(sky.frame());
@@ -359,17 +390,24 @@ impl SkyView {
     /// other time an upload makes the window build every view again.
     fn texture(&mut self, window: &mut Window) -> Option<DynamicTexture> {
         let frame = self.painted?;
-        let shown = self.texture;
-        if !std::mem::take(&mut self.fresh) {
-            return shown.map(|(texture, _)| texture);
+        if std::mem::take(&mut self.fresh) {
+            self.upload(frame, window);
+            // At rest the texture is enough, and the next move paints it whole.
+            if !self.moving {
+                self.pixels = Vec::new();
+            }
         }
+        self.texture.map(|(texture, _)| texture)
+    }
+
+    fn upload(&mut self, frame: Frame, window: &mut Window) {
         let extent = size(DevicePixels(frame.width as i32), DevicePixels(frame.height as i32));
         let stride = frame.width as u32 * 4;
-        if let Some((texture, shown)) = shown {
+        if let Some((texture, shown)) = self.texture {
             let whole = Bounds::new(point(DevicePixels(0), DevicePixels(0)), extent);
             let same = shown == frame;
             if same && window.update_dynamic_texture(texture, whole, &self.pixels, stride).is_ok() {
-                return Some(texture);
+                return;
             }
             window.remove_dynamic_texture(texture);
         }
@@ -377,7 +415,6 @@ impl SkyView {
             .create_dynamic_texture(extent, &self.pixels, stride)
             .ok()
             .map(|texture| (texture, frame));
-        self.texture.map(|(texture, _)| texture)
     }
 
     fn schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -394,8 +431,10 @@ impl SkyView {
             && self.grains.is_empty()
     }
 
-    fn at_rest(&self) -> bool {
+    fn at_rest(&self, still: bool) -> bool {
         let phase = match self.scene {
+            // Without motion the sun stays where `advance` puts it.
+            Scene::Orbit if still => 0.5,
             Scene::Orbit => return false,
             Scene::Phase { lit } | Scene::Shedding { lit } => lit,
             Scene::Eclipse => 0.0,
@@ -413,10 +452,9 @@ impl SkyView {
 impl Render for SkyView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = Self::frame(window);
-        if self.wanted != Some(frame) {
-            self.prepare(frame, cx);
-        }
-        if self.sky.is_some() && (self.moving || !self.at_rest()) {
+        self.wanted = Some(frame);
+        self.prepare(cx);
+        if self.sky.is_some() && (self.moving || !self.at_rest(cx.reduce_motion())) {
             self.schedule(window, cx);
         }
         let scale = window.scale_factor();

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### New
+
+- Apps that are open, such as a browser in use, start unselected and say so. They can still be selected by hand.
+- `clean` leaves apps that are open for later, also with `--all`. `--only` still cleans them.
+
+### Faster
+
+| What | Before | After | Gain |
+| --- | --- | --- | --- |
+| Opening the app: first results on screen | 0.47 s | 0.39 s | **1.2x** |
+| Opening the app: scan complete | 0.99 s | 0.71 s | **1.4x** |
+
+Median of 11 alternated runs on one Windows 11 PC, 6 cores and 12 threads, 32 items found, 126,000 files, disk cache warm.
+
 ### Fixed
 
 - Novilune opens on a Windows without the Visual C++ Redistributable, instead of asking for `VCRUNTIME140.dll`.

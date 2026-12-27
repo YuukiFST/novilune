@@ -73,9 +73,4 @@ impl Totals {
             _ => Mark::Some,
         }
     }
-
-    /// Everything that can be ticked is; blocked items do not count.
-    pub fn all_reachable_picked(&self) -> bool {
-        self.selected_items > 0 && self.selected_items == self.selectable_items
-    }
 }

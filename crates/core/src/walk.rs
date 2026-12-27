@@ -255,6 +255,8 @@ impl<'a> Walker<'a> {
             .par_chunks(FILES_PER_TASK)
             .map(|files| self.leaves(place, files))
             .reduce(Tally::default, sum);
+        // Not kept while everything below is walked.
+        drop(files);
         let below = folders
             .par_iter()
             .map(|found| match self.enter(place, found) {

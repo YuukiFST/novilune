@@ -27,6 +27,7 @@ It also maps a drive by folder size and keeps a history of what was freed.
 - Junctions and symlinks are never followed.
 - Build folders count only beside their manifest (`Cargo.toml`, `package.json`, ...).
 - Files in use, and temporary files from the last 24 hours, stay.
+- Apps that are open start unselected.
 - Permanent removals ask first, by name.
 - "Never clean this" keeps an item out of every cleaning.
 - No telemetry.

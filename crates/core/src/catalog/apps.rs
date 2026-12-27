@@ -11,13 +11,15 @@ use crate::win::{self, Hive};
 
 pub(super) fn items(machine: &Machine) -> Vec<Item> {
     let (mut apps, (updaters, installers)) = rayon::join(
-        || chromium::caches_by_app(machine),
+        || chromium::apps(machine),
         || rayon::join(|| updaters(machine), || browser_installers(machine)),
     );
-    for (name, caches) in other_apps(machine) {
-        apps.entry(name.to_owned()).or_default().extend(caches);
+    for (name, is_open, caches) in other_apps(machine) {
+        let app = apps.entry(name.to_owned()).or_default();
+        app.caches.extend(caches);
+        app.is_open |= is_open;
     }
-    let drafts = apps.into_iter().map(|(name, caches)| {
+    let drafts = apps.into_iter().map(|(name, app)| {
         Draft::new(
             Group::Apps,
             slug(&name),
@@ -28,25 +30,31 @@ pub(super) fn items(machine: &Machine) -> Vec<Item> {
             ),
         )
         .cost(Cost::Rebuild)
-        .trees(caches)
+        .in_use(app.is_open)
+        .trees(app.caches)
     });
     machine.collect(drafts.chain([updaters, installers, unity_downloads(machine)]))
 }
 
-fn other_apps(machine: &Machine) -> Vec<(&'static str, Vec<PathBuf>)> {
+/// `(name, whether it is open, caches)`.
+fn other_apps(machine: &Machine) -> Vec<(&'static str, bool, Vec<PathBuf>)> {
     let local = &machine.paths.local;
+    let is_open = |process: &str| machine.processes.is_running(process);
     let mut apps = vec![
-        ("Steam", steam_caches(machine)),
+        ("Steam", is_open("steam"), steam_caches(machine)),
         (
             "Battle.net",
+            is_open("battle.net"),
             vec![
                 local.join("Battle.net\\Cache"),
                 machine.paths.program_data.join("Blizzard Entertainment\\Battle.net\\Cache"),
             ],
         ),
-        ("Telegram", telegram_caches(machine)),
+        ("Telegram", is_open("telegram"), telegram_caches(machine)),
         (
             "Epic Games Overlay",
+            // The search for Chromium apps, which finds it too, tells.
+            false,
             walk::subfolders(&local.join("Epic Games\\EOSOverlay\\BrowserCache"))
                 .iter()
                 .flat_map(|folder| below(folder, CACHES))
@@ -54,6 +62,7 @@ fn other_apps(machine: &Machine) -> Vec<(&'static str, Vec<PathBuf>)> {
         ),
         (
             "Epic Games",
+            is_open("epicgameslauncher"),
             walk::subfolders(&local.join("EpicGamesLauncher\\Saved"))
                 .into_iter()
                 .filter(|folder| file_name(folder).to_lowercase().starts_with("webcache"))
@@ -62,17 +71,17 @@ fn other_apps(machine: &Machine) -> Vec<(&'static str, Vec<PathBuf>)> {
                 .collect(),
         ),
     ];
-    for (name, profiles) in [
-        ("Firefox", "Mozilla\\Firefox\\Profiles"),
-        ("Thunderbird", "Thunderbird\\Profiles"),
-        ("LibreWolf", "librewolf\\Profiles"),
-        ("Zen Browser", "zen\\Profiles"),
+    for (name, process, profiles) in [
+        ("Firefox", "firefox", "Mozilla\\Firefox\\Profiles"),
+        ("Thunderbird", "thunderbird", "Thunderbird\\Profiles"),
+        ("LibreWolf", "librewolf", "librewolf\\Profiles"),
+        ("Zen Browser", "zen", "zen\\Profiles"),
     ] {
         let caches = walk::subfolders(&local.join(profiles))
             .iter()
             .flat_map(|profile| below(profile, &["cache2", "startupCache"]))
             .collect();
-        apps.push((name, caches));
+        apps.push((name, is_open(process), caches));
     }
     apps
 }

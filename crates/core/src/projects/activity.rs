@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -20,32 +20,28 @@ const COMPILED: &[&str] = &[
 const USER_DATA: &[&str] = &["db", "db3", "sqlite", "sqlite3", "mdb", "accdb", "sav", "save"];
 const SAVE_FOLDERS: &[&str] = &["save", "saves", "savegames", "saved games"];
 
-pub(super) struct Activity {
-    pub idle_days: Option<u32>,
+/// What one walk of an output tells.
+pub(super) struct Holdings {
+    pub tally: Tally,
+    /// Newest modification time in it, in the units of `Facts`, zero for none.
+    pub newest: u64,
     /// A program ran from the output and left something of the user's there.
-    pub output_holds_user_data: bool,
-    /// What each output holds, counted on the same walk.
-    pub sizes: Vec<(PathBuf, Tally)>,
+    pub has_user_data: bool,
 }
 
-pub(super) fn of<'a>(
-    project: &Path,
-    outputs: impl Iterator<Item = &'a Path>,
-    cancel: &Cancel,
-) -> Activity {
-    let mut newest = newest_source(project);
-    let mut output_holds_user_data = false;
-    let mut sizes = Vec::new();
-    for output in outputs {
-        let witness = Witness::default();
-        let mut walker = Walker::new(cancel, Mode::Measure);
-        walker.witness = Some(&witness);
-        sizes.push((output.to_path_buf(), walker.tree(&verbatim(output))));
-        newest = newest.max(witness.file.into_inner());
-        let compiled = witness.compiled.into_inner();
-        output_holds_user_data |= compiled > 0 && witness.user_data.into_inner() > compiled;
-    }
-    Activity { idle_days: days_since(newest), output_holds_user_data, sizes }
+pub(super) fn holdings(output: &Path, cancel: &Cancel) -> Holdings {
+    let witness = Witness::default();
+    let mut walker = Walker::new(cancel, Mode::Measure);
+    walker.witness = Some(&witness);
+    let tally = walker.tree(&verbatim(output));
+    let compiled = witness.compiled.into_inner();
+    let has_user_data = compiled > 0 && witness.user_data.into_inner() > compiled;
+    Holdings { tally, newest: witness.file.into_inner(), has_user_data }
+}
+
+/// Days since `project` or its output, last touched at `newest_output`, changed.
+pub(super) fn idle_days(project: &Path, newest_output: u64) -> Option<u32> {
+    days_since(newest_source(project).max(newest_output))
 }
 
 fn days_since(time: u64) -> Option<u32> {

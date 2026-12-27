@@ -119,27 +119,30 @@ fn clean_sweeps(
     on_progress(Progress::Started(item.key.clone()));
     let meter = FreedMeter::new(&item.key, on_progress);
     let on_removed = |bytes| meter.add(bytes);
-    let mut tally = Tally::default();
-    let mut error = None;
-    for planned in plan {
+    let remove = |planned: &PlannedSweep| -> Result<Tally, Text> {
         let path = planned.sweep.path();
         if item.group == Group::Projects && verbatim(path).exists() && !projects::is_artifact(path)
         {
             let path = path.display();
-            error = Some(Text::new(
+            return Err(Text::new(
                 format!("\"{path}\" no longer sits beside its project file. Scan again"),
                 format!("\"{path}\" não está mais ao lado do arquivo do projeto. Procure de novo"),
             ));
-            continue;
         }
-        match sweep::run(guard, planned, cancel, Mode::Remove(&on_removed)) {
+        sweep::run(guard, planned, cancel, Mode::Remove(&on_removed)).map_err(|refused| {
+            Text::new(
+                format!("{refused:#}. It was left alone"),
+                format!("Ficou como estava. {refused:#}"),
+            )
+        })
+    };
+    let removals: Vec<Result<Tally, Text>> = plan.par_iter().map(remove).collect();
+    let mut tally = Tally::default();
+    let mut error = None;
+    for removal in removals {
+        match removal {
             Ok(removed) => tally += removed,
-            Err(refused) => {
-                error = Some(Text::new(
-                    format!("{refused:#}. It was left alone"),
-                    format!("Ficou como estava. {refused:#}"),
-                ));
-            }
+            Err(refused) => error = Some(refused),
         }
     }
     meter.flush();

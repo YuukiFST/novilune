@@ -14,6 +14,7 @@ use crate::paths::{SystemPaths, fold, is_below, resolved};
 use crate::processes::Processes;
 use crate::store::Settings;
 
+use activity::Holdings;
 pub(crate) use rules::is_artifact;
 use rules::{Ecosystem, Listing, Rule};
 
@@ -87,6 +88,7 @@ struct Output {
     project: PathBuf,
     rule: &'static Rule,
     path: PathBuf,
+    holds: Holdings,
 }
 
 /// One item per project and ecosystem.
@@ -111,7 +113,7 @@ pub(crate) fn discover(
         .into_par_iter()
         .filter(|_| !cancel.is_cancelled())
         .map(|((project, ecosystem), outputs)| {
-            project_item(&project, ecosystem, &outputs, settings, processes, cancel)
+            project_item(&project, ecosystem, &outputs, settings, processes)
         })
         .collect()
 }
@@ -122,13 +124,11 @@ fn project_item(
     outputs: &[Output],
     settings: &Settings,
     processes: &Processes,
-    cancel: &Cancel,
 ) -> Item {
     let needs_download = outputs.iter().any(|output| output.rule.cost == Cost::Download);
     let cost = if needs_download { Cost::Download } else { Cost::Rebuild };
-    let activity =
-        activity::of(project, outputs.iter().map(|output| output.path.as_path()), cancel);
-    let idle_days = activity.idle_days;
+    let newest_output = outputs.iter().map(|output| output.holds.newest).max().unwrap_or_default();
+    let idle_days = activity::idle_days(project, newest_output);
     let is_idle = idle_days.is_some_and(|days| days >= settings.project_idle_days);
     // Without a lockfile a reinstall may bring other versions.
     let is_reproducible = ecosystem != Ecosystem::Node || !needs_download || has_lockfile(project);
@@ -138,6 +138,7 @@ fn project_item(
         .map_or_else(|| project.display().to_string(), |name| name.to_string_lossy().into_owned());
     Item {
         blocker: processes.holding(&key).map(Blocker::Running),
+        in_use: false,
         key,
         group: Group::Projects,
         name: Text::same(name),
@@ -148,13 +149,13 @@ fn project_item(
         ),
         recommended: is_idle
             && is_reproducible
-            && !activity.output_holds_user_data
+            && !outputs.iter().any(|output| output.holds.has_user_data)
             && ecosystem != Ecosystem::PythonEnvironment,
         artifact: Some(Artifact {
             project: project.to_path_buf(),
             ecosystem: ecosystem.label(),
             idle_days,
-            sizes: activity.sizes,
+            sizes: outputs.iter().map(|output| (output.path.clone(), output.holds.tally)).collect(),
         }),
     }
 }
@@ -213,15 +214,30 @@ impl Search<'_> {
         let is_outermost = project.is_none() && depth > 0 && listing.has_manifest();
         let project = if is_repository || is_outermost { Some(dir) } else { project };
         let outputs = listing.outputs();
-        if !outputs.is_empty()
-            && let Ok(mut found) = self.outputs.lock()
-        {
-            found.extend(outputs.iter().map(|(rule, path)| Output {
-                project: project.unwrap_or(dir).to_path_buf(),
-                rule,
-                path: path.clone(),
-            }));
-        }
+        // Sized while the search goes on, so that neither waits for the other.
+        rayon::join(
+            || self.size(&outputs, project.unwrap_or(dir)),
+            || self.subfolders(dir, &listing, &outputs, depth, project),
+        );
+    }
+
+    fn size(&self, outputs: &[(&'static Rule, PathBuf)], project: &Path) {
+        outputs.par_iter().for_each(|(rule, path)| {
+            let holds = activity::holdings(path, self.cancel);
+            let output = Output { project: project.to_path_buf(), rule, path: path.clone(), holds };
+            let mut found = self.outputs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            found.push(output);
+        });
+    }
+
+    fn subfolders(
+        &self,
+        dir: &Path,
+        listing: &Listing,
+        outputs: &[(&'static Rule, PathBuf)],
+        depth: u32,
+        project: Option<&Path>,
+    ) {
         if depth >= MAX_DEPTH {
             return;
         }

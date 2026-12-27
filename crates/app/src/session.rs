@@ -2,7 +2,7 @@
 //! the engine runs on worker threads and reports back in batches.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::Context;
@@ -68,7 +68,7 @@ impl Session {
         let mut session = Self {
             settings: store.settings(),
             history: store.history(),
-            space: disk::space(&paths.system_drive).ok(),
+            space: None,
             free_before: 0,
             paths,
             stage: Stage::Scanning,
@@ -247,74 +247,6 @@ impl Session {
         self.cancel.cancel();
     }
 
-    pub fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
-        let selected = !self.rows[index].selected;
-        self.select(&[index], selected, cx);
-    }
-
-    /// Puts an item out of reach of every cleaning, or back within it.
-    pub fn toggle_kept(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.stage == Stage::Cleaning {
-            return;
-        }
-        let row = &mut self.rows[index];
-        if self.settings.kept.remove(&row.item.key) {
-            row.state = RowState::Waiting;
-        } else {
-            self.settings.kept.insert(row.item.key.clone());
-            row.state = RowState::Kept;
-        }
-        row.selected = self.settings.selects(&row.item);
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Ticks everything reachable in the group, or clears it when all of it is ticked.
-    pub fn toggle_group(&mut self, group: Group, cx: &mut Context<Self>) {
-        let selected = !self.totals(Some(group)).all_reachable_picked();
-        let indices: Vec<usize> =
-            (0..self.rows.len()).filter(|&index| self.rows[index].item.group == group).collect();
-        self.select(&indices, selected, cx);
-    }
-
-    pub fn select(&mut self, indices: &[usize], selected: bool, cx: &mut Context<Self>) {
-        if self.stage == Stage::Cleaning {
-            return;
-        }
-        for &index in indices {
-            let row = &mut self.rows[index];
-            if !row.selectable() {
-                continue;
-            }
-            row.selected = selected;
-            let key = &row.item.key;
-            self.settings.opted_in.remove(key);
-            self.settings.opted_out.remove(key);
-            // Permanent items are chosen every time, never remembered.
-            if selected && !row.item.recommended && row.item.cost != Cost::Permanent {
-                self.settings.opted_in.insert(key.clone());
-            }
-            if !selected && row.item.recommended {
-                self.settings.opted_out.insert(key.clone());
-            }
-        }
-        self.save_settings();
-        cx.notify();
-    }
-
-    pub fn select_recommended(&mut self, cx: &mut Context<Self>) {
-        if self.stage == Stage::Cleaning {
-            return;
-        }
-        self.settings.opted_in.clear();
-        self.settings.opted_out.clear();
-        for row in &mut self.rows {
-            row.selected = row.item.recommended && row.state != RowState::Kept;
-        }
-        self.save_settings();
-        cx.notify();
-    }
-
     pub fn update_settings(
         &mut self,
         rescan: bool,
@@ -329,7 +261,7 @@ impl Session {
         cx.notify();
     }
 
-    fn save_settings(&mut self) {
+    pub(crate) fn save_settings(&mut self) {
         if let Err(error) = self.store.save_settings(&self.settings) {
             let text = self.tr("Settings were not saved", "Os ajustes não foram salvos");
             self.notice = Some(Notice { text: text.to_owned(), detail: format!("{error:#}") });
@@ -357,20 +289,17 @@ impl Session {
     ) {
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let mut events = events;
             let mut ended = false;
             while !ended {
-                cx.background_executor().timer(BATCH).await;
-                let mut batch = Vec::new();
-                loop {
-                    match events.try_recv() {
-                        Ok(event) => batch.push(event),
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            ended = true;
-                            break;
-                        }
-                    }
-                }
+                let waiting = cx.background_executor().spawn(async move {
+                    let first = events.recv().ok();
+                    (first, events)
+                });
+                let first;
+                (first, events) = waiting.await;
+                ended = first.is_none();
+                let batch: Vec<E> = first.into_iter().chain(events.try_iter()).collect();
                 let current = this.update(cx, |this, cx| {
                     if this.generation != generation {
                         return false;
@@ -383,6 +312,9 @@ impl Session {
                 });
                 if !current.unwrap_or(false) {
                     return;
+                }
+                if !ended {
+                    cx.background_executor().timer(BATCH).await;
                 }
             }
             this.update(cx, |this, cx| {

@@ -19,9 +19,10 @@ Options:
   --yes          With clean: really remove. Without it nothing is deleted.
   --group <name> Only this group: system, apps, dev, projects or deep. Repeatable.
   --all          Also items that are not recommended. Never includes deep, nor
-                 what you turned off in the app.
+                 what you turned off in the app, nor apps that are open.
   --only <key>   Exactly this item, by the key that scan prints. Repeatable.
-                 The only way to remove deep and permanent items.
+                 The only way to remove deep and permanent items, and caches
+                 of an app that is open.
   --json         Print JSON.
   --lang <en|pt> Language of names and numbers.
   -h, --help     Show this help.

@@ -116,18 +116,36 @@ const GENERIC_FOLDERS: &[&str] = &[
     "roaming",
 ];
 
-/// App name to the cache folders it may have. The folders may not exist.
-pub(super) fn caches_by_app(machine: &Machine) -> BTreeMap<String, Vec<PathBuf>> {
+/// Files that Chromium keeps open in the user-data folder, or in each profile,
+/// for as long as the app runs.
+const OPEN_WHILE_RUNNING: &[&str] =
+    &["Local Storage\\leveldb\\LOCK", "Cache\\Cache_Data\\index", "GPUCache\\index"];
+
+#[derive(Default)]
+pub(super) struct App {
+    /// They may not exist.
+    pub caches: Vec<PathBuf>,
+    pub is_open: bool,
+}
+
+/// By the name of the app.
+pub(super) fn apps(machine: &Machine) -> BTreeMap<String, App> {
     let paths = machine.paths;
-    let mut apps: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    for base in [&paths.roaming, &paths.local] {
-        let Ok(folder) = Opened::open_target(base) else {
-            continue;
-        };
-        for data in user_data_folders(machine, base, &folder, 0) {
-            let app = app_name(base, &data.dir);
-            let caches = apps.entry(app).or_default();
-            caches.extend(data.caches());
+    let mut apps: BTreeMap<String, App> = BTreeMap::new();
+    let bases = [&paths.roaming, &paths.local];
+    let found: Vec<Vec<UserData>> = bases
+        .par_iter()
+        .map(|base| {
+            let folder = Opened::open_target(base);
+            folder
+                .map_or_else(|_| Vec::new(), |folder| user_data_folders(machine, base, &folder, 0))
+        })
+        .collect();
+    for (base, found) in bases.into_iter().zip(found) {
+        for data in found {
+            let app = apps.entry(app_name(base, &data.dir)).or_default();
+            app.caches.extend(data.caches());
+            app.is_open |= data.is_open();
             // Opera keeps its profile in Roaming and the caches of that
             // profile in the same place under Local.
             let relative = data.dir.strip_prefix(&paths.roaming);
@@ -135,7 +153,7 @@ pub(super) fn caches_by_app(machine: &Machine) -> BTreeMap<String, Vec<PathBuf>>
                 && fold(relative).starts_with("opera software\\")
             {
                 let mirror = data.moved(&paths.roaming, &paths.local);
-                caches.extend(mirror.caches());
+                app.caches.extend(mirror.caches());
             }
         }
     }
@@ -150,11 +168,18 @@ struct UserData {
 }
 
 impl UserData {
+    /// Each of `files` in the user-data folder and in every profile.
+    fn everywhere(&self, files: &'static [&str]) -> impl Iterator<Item = PathBuf> {
+        let folders = std::iter::once(&self.dir).chain(&self.profiles);
+        folders.flat_map(|dir| files.iter().map(move |file| dir.join(file)))
+    }
+
+    fn is_open(&self) -> bool {
+        self.everywhere(OPEN_WHILE_RUNNING).any(|file| Opened::is_locked(&file))
+    }
+
     fn caches(&self) -> Vec<PathBuf> {
-        let mut caches: Vec<PathBuf> = std::iter::once(&self.dir)
-            .chain(&self.profiles)
-            .flat_map(|dir| CACHES.iter().map(move |cache| dir.join(cache)))
-            .collect();
+        let mut caches: Vec<PathBuf> = self.everywhere(CACHES).collect();
         if self.is_electron {
             caches.push(self.dir.join("logs"));
         }

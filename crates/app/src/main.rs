@@ -12,6 +12,7 @@ mod moon;
 mod projects_view;
 mod row;
 mod scrollbar;
+mod selection;
 mod session;
 mod settings_view;
 mod shell;
@@ -30,8 +31,11 @@ use novilune_core::paths::SystemPaths;
 
 fn main() -> anyhow::Result<()> {
     marks::start();
-    let paths = SystemPaths::detect()?;
-    gpui_platform::application().with_assets(icons::Assets).run(move |cx: &mut App| {
+    // Asks the shell and every drive, while the graphics start here.
+    let paths = std::thread::spawn(SystemPaths::detect);
+    let app = gpui_platform::application().with_assets(icons::Assets);
+    let paths = paths.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    app.run(move |cx: &mut App| {
         let fonts = vec![
             Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Light.ttf").as_slice()),
             Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Regular.ttf").as_slice()),

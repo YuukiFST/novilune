@@ -409,7 +409,8 @@ fn drive_bar(session: &Session) -> Option<impl IntoElement> {
             format::size(space.free, language),
             session.tr("free", "livres")
         )))
-        .when(gained > 0, |this| {
+        // Less than this is other programs at work.
+        .when(gained >= 1024 * 1024, |this| {
             let gained = format::size(gained, language);
             this.child(div().text_color(theme::MOONLIGHT).child(format!("+{gained}")))
         })

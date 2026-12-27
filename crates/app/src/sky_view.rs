@@ -3,7 +3,7 @@
 //! eclipse.
 
 use std::f32::consts::{PI, TAU};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Bounds, Context, DevicePixels, DynamicTexture, MouseMoveEvent, Pixels, Point, Render,
@@ -34,6 +34,11 @@ const MOTE_LIFE: f32 = 2.1;
 /// How long the corona keeps moving before it holds still.
 const SHIMMER: f32 = 14.0;
 const CORONA_AT_REST: f32 = 0.52;
+/// Seconds after which the flash is gone and only the slow shimmer is left.
+const FLASH: f32 = 4.0;
+/// Between two pictures of the shimmer, whose steps are then still about one
+/// level of a channel. Just under a frame at 60 Hz.
+const SHIMMER_STEP: Duration = Duration::from_millis(15);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scene {
@@ -79,6 +84,10 @@ pub struct SkyView {
     wanted: Option<Frame>,
     texture: Option<(DynamicTexture, Frame)>,
     pixels: Vec<u8>,
+    /// Frame of `pixels`, once painted.
+    painted: Option<Frame>,
+    /// `pixels` changed since the texture took them.
+    fresh: bool,
     phase: Spring,
     lean: [Spring; 2],
     lean_target: [f32; 2],
@@ -94,6 +103,7 @@ pub struct SkyView {
     seed: u32,
     last_frame: Option<Instant>,
     scheduled: bool,
+    moving: bool,
 }
 
 impl SkyView {
@@ -104,6 +114,8 @@ impl SkyView {
             wanted: None,
             texture: None,
             pixels: Vec::new(),
+            painted: None,
+            fresh: false,
             phase: Spring(SpringState { position: PI, velocity: 0.0 }),
             lean: [Spring::default(); 2],
             lean_target: [0.0; 2],
@@ -117,6 +129,7 @@ impl SkyView {
             seed: 0x1234_5678,
             last_frame: None,
             scheduled: false,
+            moving: false,
         }
     }
 
@@ -321,30 +334,42 @@ impl SkyView {
             return;
         }
         let now = Instant::now();
+        if self.only_shimmers() && self.last_frame.is_some_and(|last| now - last < SHIMMER_STEP) {
+            self.schedule(window, cx);
+            return;
+        }
         let elapsed = self.last_frame.map_or(0.0, |last| (now - last).as_secs_f32().min(0.05));
         let moving = self.advance(elapsed, cx.reduce_motion());
         self.last_frame = moving.then_some(now);
 
         let look = self.look();
         let motes: Vec<Mote> = self.grains.iter().map(|grain| grain.mote).collect();
-        let Some(sky) = &self.sky else { return };
+        let Some(sky) = &mut self.sky else { return };
         let night = [theme::BACKGROUND.r, theme::BACKGROUND.g, theme::BACKGROUND.b];
         sky.paint(&look, &motes, night, &mut self.pixels);
-        self.upload(sky.frame(), window);
-        if moving {
-            self.schedule(window, cx);
-        }
+        self.painted = Some(sky.frame());
+        self.fresh = true;
+        // Drawing the page asks for the next frame, so the sky rests while
+        // another page is open.
+        self.moving = moving;
         cx.notify();
     }
 
-    fn upload(&mut self, frame: Frame, window: &mut Window) {
+    /// The texture with the latest pixels. Called while the window paints: at any
+    /// other time an upload makes the window build every view again.
+    fn texture(&mut self, window: &mut Window) -> Option<DynamicTexture> {
+        let frame = self.painted?;
+        let shown = self.texture;
+        if !std::mem::take(&mut self.fresh) {
+            return shown.map(|(texture, _)| texture);
+        }
         let extent = size(DevicePixels(frame.width as i32), DevicePixels(frame.height as i32));
         let stride = frame.width as u32 * 4;
-        if let Some((texture, shown)) = self.texture {
+        if let Some((texture, shown)) = shown {
             let whole = Bounds::new(point(DevicePixels(0), DevicePixels(0)), extent);
             let same = shown == frame;
             if same && window.update_dynamic_texture(texture, whole, &self.pixels, stride).is_ok() {
-                return;
+                return Some(texture);
             }
             window.remove_dynamic_texture(texture);
         }
@@ -352,6 +377,7 @@ impl SkyView {
             .create_dynamic_texture(extent, &self.pixels, stride)
             .ok()
             .map(|texture| (texture, frame));
+        self.texture.map(|(texture, _)| texture)
     }
 
     fn schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -361,14 +387,20 @@ impl SkyView {
         }
     }
 
+    fn only_shimmers(&self) -> bool {
+        self.eclipse_age.is_some_and(|age| age > FLASH)
+            && self.lean.map(Spring::value) == self.lean_target
+            && self.red.value() == self.blood_moon as u8 as f32
+            && self.grains.is_empty()
+    }
+
     fn at_rest(&self) -> bool {
-        let shown = self.texture.map(|(_, frame)| frame);
         let phase = match self.scene {
             Scene::Orbit => return false,
             Scene::Phase { lit } | Scene::Shedding { lit } => lit,
             Scene::Eclipse => 0.0,
         };
-        shown == self.sky.as_ref().map(Sky::frame)
+        self.painted == self.sky.as_ref().map(Sky::frame)
             && ((self.phase.value().cos() + 1.0) / 2.0 - phase).abs() < 0.001
             && self.lean.map(Spring::value) == self.lean_target
             && self.red.value() == self.blood_moon as u8 as f32
@@ -384,12 +416,11 @@ impl Render for SkyView {
         if self.wanted != Some(frame) {
             self.prepare(frame, cx);
         }
-        if self.sky.is_some() && !self.at_rest() {
+        if self.sky.is_some() && (self.moving || !self.at_rest()) {
             self.schedule(window, cx);
         }
         let scale = window.scale_factor();
-        let texture = self.texture;
-        let shown = texture.map_or(frame, |(_, frame)| frame);
+        let shown = self.painted.unwrap_or(frame);
         let this = cx.entity();
         let logical = |pixels: usize| px(pixels as f32 / scale);
         div()
@@ -401,8 +432,9 @@ impl Render for SkyView {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds: Bounds<Pixels>, _, window, _| {
-                        if let Some((texture, _)) = texture {
+                    move |bounds: Bounds<Pixels>, _, window, cx| {
+                        let texture = this.update(cx, |this, _| this.texture(window));
+                        if let Some(texture) = texture {
                             window.paint_dynamic_texture(bounds, texture).ok();
                         }
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {

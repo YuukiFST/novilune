@@ -3,6 +3,8 @@
 //! The surface (relief and albedo) is computed once per size; a change of light
 //! only re-lights it, which is cheap enough to do every frame.
 
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 const CRATERS: usize = 1500;
@@ -10,7 +12,6 @@ const EARTHSHINE: Vec3 = [0.030, 0.033, 0.040];
 
 pub type Vec3 = [f32; 3];
 
-#[derive(Clone, Copy)]
 struct Texel {
     /// Position on the unit sphere, which is also its smooth normal.
     sphere: Vec3,
@@ -19,9 +20,24 @@ struct Texel {
     albedo: f32,
 }
 
+/// One list per axis, so whole rows go through the vector unit.
+struct Axes([Vec<f32>; 3]);
+
+impl Axes {
+    fn of(texels: &[Texel], vector: fn(&Texel) -> Vec3) -> Self {
+        Self([0, 1, 2].map(|axis| texels.iter().map(|texel| vector(texel)[axis]).collect()))
+    }
+
+    fn span(&self, span: Range<usize>) -> [&[f32]; 3] {
+        [0, 1, 2].map(|axis| &self.0[axis][span.clone()])
+    }
+}
+
 pub struct Moon {
     side: usize,
-    texels: Vec<Texel>,
+    sphere: Axes,
+    normal: Axes,
+    albedo: Vec<f32>,
     /// Film response for 0..1 in 1024 steps; `powf` per pixel is too slow.
     response: Vec<f32>,
 }
@@ -56,37 +72,54 @@ impl Moon {
             ]);
             Texel { sphere, normal, albedo: albedo(sphere, &craters) }
         };
-        let texels = (0..side * side).into_par_iter().map(texel).collect();
+        let texels: Vec<Texel> = (0..side * side).into_par_iter().map(texel).collect();
         let response = (0..=1024).map(|step| (step as f32 / 1024.0).powf(0.8)).collect();
-        Self { side, texels, response }
+        Self {
+            side,
+            sphere: Axes::of(&texels, |texel| texel.sphere),
+            normal: Axes::of(&texels, |texel| texel.normal),
+            albedo: texels.iter().map(|texel| texel.albedo).collect(),
+            response,
+        }
     }
 
     pub fn side(&self) -> usize {
         self.side
     }
 
-    /// Color of the surface at a pixel of the disc's square.
-    pub fn color(&self, x: usize, y: usize, light: Vec3, sunlight: Vec3) -> Vec3 {
-        let texel = &self.texels[y * self.side + x];
-        let sun = sunlight_on(texel, light);
-        [0, 1, 2].map(|c| {
-            let surface = texel.albedo * (sun * sunlight[c] + EARTHSHINE[c]);
-            self.response[(surface.min(1.0) * 1024.0) as usize]
-        })
+    /// Colors of the surface along a line of the disc's square, from `first`.
+    pub fn colors(&self, first: usize, line: usize, light: Vec3, sunlight: Vec3, out: &mut [Vec3]) {
+        const RUN: usize = 64;
+        let mut start = line * self.side + first;
+        for out in out.chunks_mut(RUN) {
+            let span = start..start + out.len();
+            start = span.end;
+            let mut sun = [0.0; RUN];
+            let sun = &mut sun[..out.len()];
+            sunlight_on(self.sphere.span(span.clone()), self.normal.span(span.clone()), light, sun);
+            for ((color, sun), albedo) in out.iter_mut().zip(sun).zip(&self.albedo[span]) {
+                *color = [0, 1, 2].map(|c| {
+                    let surface = albedo * (*sun * sunlight[c] + EARTHSHINE[c]);
+                    self.response[(surface.min(1.0) * 1024.0) as usize]
+                });
+            }
+        }
     }
 }
 
 /// Lommel-Seeliger with some Lambert: dust scatters light back, so a full moon
 /// looks like a flat disc and not like a ball.
-fn sunlight_on(texel: &Texel, light: Vec3) -> f32 {
-    let day = smoothstep(-0.03, 0.10, dot(texel.sphere, light));
-    if day == 0.0 {
-        return 0.0;
+fn sunlight_on(sphere: [&[f32]; 3], normal: [&[f32]; 3], light: Vec3, out: &mut [f32]) {
+    let count = out.len();
+    let [sx, sy, sz] = sphere.map(|axis| &axis[..count]);
+    let [nx, ny, nz] = normal.map(|axis| &axis[..count]);
+    for i in 0..count {
+        let day = smoothstep(-0.03, 0.10, dot([sx[i], sy[i], sz[i]], light));
+        let incidence = dot([nx[i], ny[i], nz[i]], light).max(0.0);
+        let emission = sz[i].max(0.05);
+        let dusty = 1.5 * incidence / (incidence + emission);
+        out[i] = day * (0.62 * dusty + 0.38 * incidence);
     }
-    let incidence = dot(texel.normal, light).max(0.0);
-    let emission = texel.sphere[2].max(0.05);
-    let dusty = 1.5 * incidence / (incidence + emission);
-    day * (0.62 * dusty + 0.38 * incidence)
 }
 
 struct Crater {
@@ -128,7 +161,7 @@ fn craters() -> Vec<Crater> {
 
 fn relief(size: usize, radius: f32, center: f32, craters: &[Crater]) -> Vec<f32> {
     let mut height = vec![0.0; size * size];
-    for (index, value) in height.iter_mut().enumerate() {
+    height.par_iter_mut().enumerate().for_each(|(index, value)| {
         let x = ((index % size) as f32 - center) / radius;
         let y = ((index / size) as f32 - center) / radius;
         let flat = x * x + y * y;
@@ -137,7 +170,7 @@ fn relief(size: usize, radius: f32, center: f32, craters: &[Crater]) -> Vec<f32>
             let rough = 1.0 - 0.75 * mare(point);
             *value = rough * (0.020 * fbm(point, 7.0, 4) + 0.006 * fbm(point, 34.0, 3));
         }
-    }
+    });
     for crater in craters {
         let reach = crater.radius * 1.7 * radius;
         let column = crater.center[0] * radius + center;

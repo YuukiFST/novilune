@@ -39,8 +39,9 @@ fn master() -> RgbaImage {
     let center = moon.side() as f32 / 2.0 - 0.5;
     let radius = center - 1.0;
     RgbaImage::from_fn(MASTER as u32, MASTER as u32, |x, y| {
-        let color = moon.color(x as usize, y as usize, light, [1.0, 0.98, 0.94]);
-        let [red, green, blue] = color.map(|c| (c.max(NIGHT) * 255.0) as u8);
+        let mut color = [[0.0; 3]];
+        moon.colors(x as usize, y as usize, light, [1.0, 0.98, 0.94], &mut color);
+        let [red, green, blue] = color[0].map(|c| (c.max(NIGHT) * 255.0) as u8);
         let distance = ((x as f32 - center).powi(2) + (y as f32 - center).powi(2)).sqrt();
         let alpha = ((radius - distance + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
         Rgba([red, green, blue, alpha])

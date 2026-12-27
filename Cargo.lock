@@ -2733,7 +2733,7 @@ dependencies = [
 
 [[package]]
 name = "novilune"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "novilune-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "novilune-core",
@@ -2756,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "novilune-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "rayon",
